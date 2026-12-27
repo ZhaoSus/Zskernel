@@ -22,12 +22,11 @@ banner, and the current and latest version numbers are shown during the check.
 A newer remote version stops the load; the same or an older remote version
 continues. A network or malformed-response failure also stops the load.
 
-The remote version is a separate release number, not the `3.0` branding version
-inside the embedded module. `kT3ClientVersion` in `sdk/tools/native_loader.cpp`
-is the client baseline and is currently `1000`. Bump it whenever a new loader
-build is published with a newly announced version in the T3 console. The T3
-program credentials live in `sdk/tools/t3_client.cpp`; mbedTLS and the Android
-system CA store are required for the HTTPS connection.
+The remote version follows the loader product version, currently `3.0`.
+`kT3ClientVersion` in `sdk/tools/native_loader.cpp` must match the T3 console.
+Increase both versions on every release. The T3 program credentials live in
+`sdk/tools/t3_client.cpp`; mbedTLS and the Android system CA store are required
+for the HTTPS connection.
 
 ## Touch Aim V2 injection
 

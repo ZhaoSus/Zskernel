@@ -437,9 +437,8 @@ static bool decode_and_verify(const embedded_module& module,
 
 /* ---- T3 announcement and version check ---- */
 
-/* Product updates are published in the T3 console. Keep this independent
- * from the ZSKernel branding version printed in the banner. */
-static constexpr const char* kT3ClientVersion = "1000";
+/* Keep in sync with the T3 console version and bump on every release. */
+static constexpr const char* kT3ClientVersion = "3.0";
 
 /* Strict "major[.minor[.patch]]" parse: digits only, max 9 digits per part. */
 static bool parse_version(const std::string& text, int out[3]) {
