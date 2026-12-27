@@ -488,7 +488,7 @@ static int compare_version(const std::string& left, const std::string& right) {
 
 static bool check_version(const T3Content& content) {
     if (!content.version_ok) {
-        warn("无法连接T3验证服务器");
+        warn("无法连接服务器");
         if (!g_quiet && !content.version_error.empty()) {
             std::printf("%s[x] %s%s\n", kRed,
                         content.version_error.c_str(), kReset);
