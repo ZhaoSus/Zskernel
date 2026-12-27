@@ -17,14 +17,18 @@ CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<k
 ## Loader announcement and version check
 
 The native loader fetches its announcement and latest version from the T3
-console before loading a module. The announcement is shown below the welcome
-banner, and the current and latest version numbers are shown during the check.
-A newer remote version stops the load; the same or an older remote version
-continues. A network or malformed-response failure also stops the load.
+console before loading a module. On success, the normal (non-quiet) output
+reports that the version check passed and that the local version is current.
+The latest version is retrieved from T3, but the successful message does not
+print either version number; those numbers are shown only when a newer remote
+version is found. A newer remote version stops the load; the same or an older
+remote version continues. A network or malformed-response failure also stops
+the load.
 
 The remote version follows the loader product version, currently `3.1`.
-`kT3ClientVersion` in `sdk/tools/native_loader.cpp` must match the T3 console.
-Increase both versions on every release. The T3 program credentials live in
+`kT3ClientVersion` in `sdk/tools/native_loader.cpp`, `DFM_MODULE_VERSION` in
+`dfm_module.h`, and the CMake SDK package version must match the T3 console.
+Increase them together on every release. The T3 program credentials live in
 `sdk/tools/t3_client.cpp`; mbedTLS and the Android system CA store are required
 for the HTTPS connection.
 
