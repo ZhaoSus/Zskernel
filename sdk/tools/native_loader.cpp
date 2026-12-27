@@ -8,7 +8,6 @@
  * shell or insmod is involved. The menu, banner and status flow mirror the old
  * shell loader.
  */
-#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -20,13 +19,8 @@
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
-#include <pthread.h>
-#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/ioctl.h>
-#include <sys/time.h>
 #include <sys/system_properties.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -34,15 +28,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
-#if !defined(ZSKERNEL_HTTPS)
-#error "mbedTLS support (ZSKERNEL_HTTPS) is required for the version check"
-#endif
-
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/entropy.h>
-#include <mbedtls/net_sockets.h>
-#include <mbedtls/ssl.h>
-#include <mbedtls/x509_crt.h>
+#include "t3_client.h"
 
 #if defined(ZSKERNEL_EMBEDDED_MODULES)
 #include "dfm_native_modules.h"
@@ -83,7 +69,6 @@ static constexpr unsigned long kDfmMemIocReadBatch =
 static constexpr const char* kDfmPrepareUnloadPath =
     "/sys/module/dfm/parameters/prepare_unload";
 static constexpr const char* kVersion = DFM_EMBEDDED_MODULE_VERSION;
-static constexpr const char* kVersionFull = DFM_EMBEDDED_MODULE_VERSION;
 static constexpr const char* kTgUrl = "https://t.me/BAIFRE";
 static constexpr unsigned int kMaxRawModuleBytes = 256u * 1024u * 1024u;
 
@@ -450,344 +435,13 @@ static bool decode_and_verify(const embedded_module& module,
     return decode_module(module, raw) && verify_module(module, raw);
 }
 
-/* ---- version check (real HTTPS via mbedTLS, strict pass/fail) ---- */
+/* ---- T3 announcement and version check ---- */
 
-static const char* const kVersionUrl =
-    "/2687bec922cbed3dc7b54770e8337f7f?qq_aio_chat_type=2";
+/* Product updates are published in the T3 console. Keep this independent
+ * from the ZSKernel branding version printed in the banner. */
+static constexpr const char* kT3ClientVersion = "1000";
 
-static long long monotonic_ms() {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return static_cast<long long>(now.tv_sec) * 1000 +
-           static_cast<long long>(now.tv_nsec) / 1000000;
-}
-
-struct ResolveJob {
-    const char* host;
-    const char* port;
-    struct addrinfo* result;
-    std::atomic<int> done;
-};
-
-static void* resolve_thread(void* argument) {
-    ResolveJob* job = static_cast<ResolveJob*>(argument);
-    struct addrinfo hints;
-    std::memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    job->result = nullptr;
-    if (getaddrinfo(job->host, job->port, &hints, &job->result) != 0)
-        job->result = nullptr;
-    job->done.store(1);
-    return nullptr;
-}
-
-/* getaddrinfo() has no timeout of its own; a stuck resolver would otherwise
- * freeze startup. The job is leaked when the resolver misses the deadline
- * because the thread cannot be cancelled; the process is short-lived. */
-static struct addrinfo* resolve_with_timeout(const char* host,
-                                             const char* port,
-                                             int timeout_ms) {
-    ResolveJob* job = new ResolveJob{host, port, nullptr};
-    if (job == nullptr)
-        return nullptr;
-    pthread_t thread;
-    if (pthread_create(&thread, nullptr, resolve_thread, job) != 0) {
-        delete job;
-        return nullptr;
-    }
-    pthread_detach(thread);
-    const long long deadline = monotonic_ms() + timeout_ms;
-    while (!job->done.load() && monotonic_ms() < deadline)
-        usleep(5000);
-    if (!job->done.load())
-        return nullptr;
-    struct addrinfo* result = job->result;
-    delete job;
-    return result;
-}
-
-/* Non-blocking connect with a deadline: a dead network must not hang the UI. */
-static int tcp_connect_timeout(const char* host, const char* port,
-                               int timeout_ms) {
-    struct addrinfo hints;
-    std::memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* addresses = resolve_with_timeout(host, port, 3000);
-    if (addresses == nullptr)
-        return -1;
-
-    int connected_fd = -1;
-    for (struct addrinfo* entry = addresses; entry && connected_fd < 0;
-         entry = entry->ai_next) {
-        const int fd = socket(entry->ai_family, entry->ai_socktype, 0);
-        if (fd < 0)
-            continue;
-        const int flags = fcntl(fd, F_GETFL, 0);
-        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-            close(fd);
-            continue;
-        }
-        int result = connect(fd, entry->ai_addr, entry->ai_addrlen);
-        if (result != 0 && errno == EINPROGRESS) {
-            struct pollfd poller;
-            poller.fd = fd;
-            poller.events = POLLOUT;
-            poller.revents = 0;
-            int poll_result;
-            do {
-                poll_result = poll(&poller, 1, timeout_ms);
-            } while (poll_result < 0 && errno == EINTR);
-            if (poll_result > 0) {
-                int socket_error = 0;
-                socklen_t length = sizeof(socket_error);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error,
-                               &length) == 0 &&
-                    socket_error == 0)
-                    result = 0;
-            }
-        }
-        if (result == 0) {
-            (void)fcntl(fd, F_SETFL, flags);
-            connected_fd = fd;
-        } else {
-            close(fd);
-        }
-    }
-    freeaddrinfo(addresses);
-    return connected_fd;
-}
-
-/* Trust anchors from the platform store; silently skip unreadable entries. */
-static unsigned int load_system_ca(mbedtls_x509_crt* chain) {
-    unsigned int loaded = 0;
-    DIR* dir = opendir("/system/etc/security/cacerts");
-    if (!dir)
-        return 0;
-    while (struct dirent* entry = readdir(dir)) {
-        if (entry->d_name[0] == '.')
-            continue;
-        char path[512];
-        std::snprintf(path, sizeof(path), "/system/etc/security/cacerts/%s",
-                      entry->d_name);
-        if (mbedtls_x509_crt_parse_file(chain, path) == 0)
-            ++loaded;
-    }
-    closedir(dir);
-    return loaded;
-}
-
-static bool dechunk(const std::string& in, std::string* out);
-
-/* Returns the page body, or false when the request could not be completed. */
-static bool https_get(const char* host, const char* path, std::string* body) {
-    mbedtls_net_context server;
-    mbedtls_ssl_context ssl;
-    mbedtls_ssl_config conf;
-    mbedtls_x509_crt ca;
-    mbedtls_entropy_context entropy;
-    mbedtls_ctr_drbg_context drbg;
-    mbedtls_net_init(&server);
-    mbedtls_ssl_init(&ssl);
-    mbedtls_ssl_config_init(&conf);
-    mbedtls_x509_crt_init(&ca);
-    mbedtls_entropy_init(&entropy);
-    mbedtls_ctr_drbg_init(&drbg);
-
-    bool ok_result = false;
-    bool handshake_done = false;
-    const char* personal = "okhttp";
-    char request[512];
-
-    if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
-                              reinterpret_cast<const unsigned char*>(personal),
-                              std::strlen(personal)) != 0)
-        goto out;
-    if (load_system_ca(&ca) == 0 || ca.version == 0) {
-        err("驱动版本验证失败,无法读取系统证书库!");
-        goto out;
-    }
-
-    if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
-                                    MBEDTLS_SSL_TRANSPORT_STREAM,
-                                    MBEDTLS_SSL_PRESET_DEFAULT) != 0)
-        goto out;
-    mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
-    mbedtls_ssl_conf_ca_chain(&conf, &ca, nullptr);
-
-    if (mbedtls_ssl_setup(&ssl, &conf) != 0)
-        goto out;
-    if (mbedtls_ssl_set_hostname(&ssl, host) != 0)
-        goto out;
-    {
-        const int fd = tcp_connect_timeout(host, "443", 5000);
-        if (fd < 0)
-            goto out;
-        server.fd = fd;
-    }
-
-    {
-        struct timeval timeout;
-        timeout.tv_sec = 5;
-        timeout.tv_usec = 0;
-        (void)setsockopt(server.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                         sizeof(timeout));
-        (void)setsockopt(server.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
-                         sizeof(timeout));
-    }
-
-    mbedtls_ssl_set_bio(&ssl, &server, mbedtls_net_send, mbedtls_net_recv,
-                        nullptr);
-    {
-        const long long deadline = monotonic_ms() + 8000;
-        for (;;) {
-            const int result = mbedtls_ssl_handshake(&ssl);
-            if (result == 0) {
-                handshake_done = true;
-                break;
-            }
-            if (result != MBEDTLS_ERR_SSL_WANT_READ &&
-                result != MBEDTLS_ERR_SSL_WANT_WRITE)
-                break;
-            if (monotonic_ms() > deadline)
-                break;
-        }
-        if (!handshake_done)
-            goto out;
-    }
-
-    if (std::snprintf(request, sizeof(request),
-                      "GET %s HTTP/1.1\r\nHost: %s\r\n"
-                      "User-Agent: okhttp/3.14.9\r\nAccept: */*\r\n"
-                      "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                      path, host, kVersionFull) >= int(sizeof(request))) {
-        goto out;
-    }
-    {
-        const size_t request_len = std::strlen(request);
-        size_t sent = 0;
-        const long long deadline = monotonic_ms() + 8000;
-        while (sent < request_len) {
-            const int written = mbedtls_ssl_write(
-                &ssl,
-                reinterpret_cast<const unsigned char*>(request) + sent,
-                request_len - sent);
-            if (written > 0) {
-                sent += size_t(written);
-                continue;
-            }
-            if (written == MBEDTLS_ERR_SSL_WANT_READ ||
-                written == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                if (monotonic_ms() > deadline)
-                    break;
-                continue;
-            }
-            break;
-        }
-        if (sent != request_len)
-            goto out;
-    }
-
-    {
-        std::string response;
-        unsigned char buffer[2048];
-        const long long deadline = monotonic_ms() + 10000;
-        for (;;) {
-            const int got = mbedtls_ssl_read(&ssl, buffer, sizeof(buffer));
-            if (got == MBEDTLS_ERR_SSL_WANT_READ ||
-                got == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                if (monotonic_ms() > deadline)
-                    break;
-                continue;
-            }
-            if (got <= 0)
-                break;
-            response.append(reinterpret_cast<const char*>(buffer),
-                            size_t(got));
-            if (response.size() > 512u * 1024u)
-                break;
-        }
-        if (response.empty())
-            goto out;
-        if (response.compare(0, 12, "HTTP/1.1 200") != 0)
-            goto out;
-        const size_t header_end = response.find("\r\n\r\n");
-        if (header_end == std::string::npos)
-            goto out;
-        if (response.find("Transfer-Encoding: chunked") !=
-                std::string::npos ||
-            response.find("transfer-encoding: chunked") !=
-                std::string::npos) {
-            std::string decoded;
-            if (!dechunk(response.substr(header_end + 4), &decoded))
-                goto out;
-            *body = decoded;
-        } else {
-            *body = response.substr(header_end + 4);
-        }
-        ok_result = true;
-    }
-
-out:
-    if (handshake_done)
-        mbedtls_ssl_close_notify(&ssl);
-    mbedtls_net_free(&server);
-    mbedtls_ssl_free(&ssl);
-    mbedtls_ssl_config_free(&conf);
-    mbedtls_x509_crt_free(&ca);
-    mbedtls_ctr_drbg_free(&drbg);
-    mbedtls_entropy_free(&entropy);
-    return ok_result;
-}
-
-/* Decode a Transfer-Encoding: chunked body; returns false on malformed data. */
-static bool dechunk(const std::string& in, std::string* out) {
-    size_t pos = 0;
-    out->clear();
-    while (pos < in.size()) {
-        const size_t eol = in.find("\r\n", pos);
-        if (eol == std::string::npos)
-            return false;
-        const std::string line = in.substr(pos, eol - pos);
-        char* endptr = nullptr;
-        errno = 0;
-        const unsigned long length =
-            std::strtoul(line.c_str(), &endptr, 16);
-        if (errno != 0 || endptr == line.c_str() ||
-            (*endptr != '\0' && *endptr != ';'))
-            return false;
-        pos = eol + 2;
-        if (length == 0)
-            return true;
-        if (length > in.size() - pos)
-            return false;
-        out->append(in, pos, length);
-        pos += length;
-        if (in.size() - pos < 2 || in[pos] != '\r' || in[pos + 1] != '\n')
-            return false;
-        pos += 2;
-    }
-    return true;
-}
-
-static bool extract_html_content(const std::string& page, std::string* out) {
-    const std::string key = "\"html_content\"";
-    size_t at = page.find(key);
-    if (at == std::string::npos)
-        return false;
-    at = page.find('"', at + key.size());
-    if (at == std::string::npos)
-        return false;
-    const size_t end = page.find('"', at + 1);
-    if (end == std::string::npos)
-        return false;
-    *out = page.substr(at + 1, end - at - 1);
-    return true;
-}
-
-/* Strict "major[.minor[.patch]]" parse: digits only, no empty/overlong parts. */
+/* Strict "major[.minor[.patch]]" parse: digits only, max 9 digits per part. */
 static bool parse_version(const std::string& text, int out[3]) {
     if (text.empty() || text.size() > 32)
         return false;
@@ -820,7 +474,7 @@ static bool valid_version(const std::string& text) {
     return parse_version(text, parsed);
 }
 
-/* >0 when right is newer than left. */
+/* Positive when right is newer than left; zero for equal or invalid input. */
 static int compare_version(const std::string& left, const std::string& right) {
     int l[3] = {0, 0, 0};
     int r[3] = {0, 0, 0};
@@ -833,25 +487,46 @@ static int compare_version(const std::string& left, const std::string& right) {
     return 0;
 }
 
-static bool check_version() {
-    std::string page;
-    if (!https_get("sharechain.qq.com", kVersionUrl, &page)) {
-        warn("无法连接版本服务器");
+static bool check_version(const T3Content& content) {
+    if (!content.version_ok) {
+        warn("无法连接T3验证服务器");
+        if (!g_quiet && !content.version_error.empty()) {
+            std::printf("%s[x] %s%s\n", kRed,
+                        content.version_error.c_str(), kReset);
+        }
         err("驱动版本验证失败,请检查网络后重试!");
         return false;
     }
-    std::string remote;
-    if (!extract_html_content(page, &remote) || !valid_version(remote)) {
+    if (!valid_version(content.latest_version)) {
         err("驱动版本验证失败,版本号格式无效!");
         return false;
     }
-    if (compare_version(kVersionFull, remote) != 0) {
-        err("驱动版本验证失败,请更新最新版本!");
+    if (!g_quiet) {
+        if (content.notice_ok) {
+            if (!content.notice.empty()) {
+                std::printf("\n%s[公告]%s %s%s%s\n", kCyan, kReset,
+                            kYellow, content.notice.c_str(), kReset);
+            } else {
+                info("暂无公告");
+            }
+        } else {
+            warn("公告获取失败,不影响版本检查");
+        }
+    }
+    if (compare_version(kT3ClientVersion, content.latest_version) > 0) {
+        if (!g_quiet) {
+            std::printf("%s[-] 当前版本: %s  最新版本: %s%s\n",
+                        kYellow, kT3ClientVersion,
+                        content.latest_version.c_str(), kReset);
+        }
+        err("发现新版本,请更新后重试!");
         return false;
     }
-    if (!g_quiet)
-        std::printf("%s[√] 驱动版本验证通过,当前已是最新版本!%s\n",
-                    kMagenta, kReset);
+    if (!g_quiet) {
+        std::printf("%s[√] 驱动版本验证通过! 当前 %s, 最新 %s%s\n",
+                    kGreen, kT3ClientVersion,
+                    content.latest_version.c_str(), kReset);
+    }
     return true;
 }
 
@@ -1575,6 +1250,9 @@ static void usage(std::FILE* stream, const char* program) {
         "  %s --unload            卸载已加载的模块\n"
         "  %s --help              显示本帮助\n"
         "\n"
+        "启动时从T3验证服务获取公告并检查版本。有新版本时阻止加载；\n"
+        "同一版本或本地版本较新时继续。\n"
+        "\n"
         "说明: 6 个内核版本的驱动已内嵌在本可执行文件里，加载时直接以\n"
         "memfd + finit_module 注入内核，不会在磁盘上释放任何 .ko 文件。\n"
         "需要 root 权限；本程序是 ELF 可执行文件，直接运行（不要用 sh）。\n"
@@ -1605,7 +1283,7 @@ int main(int argc, char** argv) {
             return kExitOk;
         }
         if (std::strcmp(argument, "--version") == 0) {
-            std::printf("ZSKernel %s (loader %s)\n", kVersion, kVersionFull);
+            std::printf("ZSKernel %s (T3 client %s)\n", kVersion, kT3ClientVersion);
             return kExitOk;
         }
         if (std::strcmp(argument, "-q") == 0) {
@@ -1682,9 +1360,10 @@ int main(int argc, char** argv) {
     }
 
     if (!g_quiet)
-        std::printf("%s[-] 正在向服务器验证驱动版本请稍后...%s\n",
+        std::printf("%s[-] 正在从T3服务器获取公告并验证驱动版本请稍后...%s\n",
                     kMagenta, kReset);
-    if (!check_version())
+    const T3Content t3_content = t3_fetch_content();
+    if (!check_version(t3_content))
         return kExitFailure;
 
     std::printf("\n%s[-] 你的当前内核版本是：%s%s\n\n", kTeal, kReset,

@@ -14,6 +14,21 @@ make -j"$(nproc)" KDIR="$KERNEL_SRC"
 
 CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. Pull request archives are available in the `dfm-kernel-modules` workflow artifact.
 
+## Loader announcement and version check
+
+The native loader fetches its announcement and latest version from the T3
+console before loading a module. The announcement is shown below the welcome
+banner, and the current and latest version numbers are shown during the check.
+A newer remote version stops the load; the same or an older remote version
+continues. A network or malformed-response failure also stops the load.
+
+The remote version is a separate release number, not the `3.0` branding version
+inside the embedded module. `kT3ClientVersion` in `sdk/tools/native_loader.cpp`
+is the client baseline and is currently `1000`. Bump it whenever a new loader
+build is published with a newly announced version in the T3 console. The T3
+program credentials live in `sdk/tools/t3_client.cpp`; mbedTLS and the Android
+system CA store are required for the HTTPS connection.
+
 ## Touch Aim V2 injection
 
 The Touch Aim V2 ioctl ABI is unchanged; the kernel-side backend now uses an

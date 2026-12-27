@@ -1,0 +1,864 @@
+/*
+ * Minimal T3 client for the native loader.
+ *
+ * The console is configured for RSA/PKCS#1 v1.5 request encryption and
+ * Base64 transport encoding. Each request value is encrypted independently;
+ * the request signature is the lowercase MD5 hex digest of
+ * "t=<encrypted t>&<APPKEY>", then encrypted like any other value.
+ * Responses are Base64 encoded and decrypted with the public exponent.
+ */
+#include "t3_client.h"
+
+#if !defined(ZSKERNEL_HTTPS)
+#error "mbedTLS support (ZSKERNEL_HTTPS) is required for the T3 client"
+#endif
+
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/md5.h>
+#include <mbedtls/net_sockets.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/rsa.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/x509_crt.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <vector>
+
+#include <dirent.h>
+#include <netdb.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+namespace {
+
+/* Program credentials for ZhaoSus/zskernel. The APPKEY is shared with the
+ * console and is necessarily extractable from any client that verifies itself. */
+static const char* const kServerPool[] = {
+    "w.t3yanzheng.com",
+    "w2.t3yanzheng.com",
+    "w3.t3yanzheng.com",
+    "w4.t3yanzheng.com",
+    "w5.t3yanzheng.com",
+    "w.t3data.net",
+};
+static constexpr size_t kServerCount =
+    sizeof(kServerPool) / sizeof(kServerPool[0]);
+static const char* const kNoticeCode = "53E1012C57C118A9";
+static const char* const kVersionCode = "57E839A848292FED";
+static const char* const kAppKey = "08cc7c5f5de13b2400ce4ad1a6e6e8ec";
+static const char* const kPublicKeyPem =
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCYUFjIcWLZNnfKxLvfzQv3YhGV\n"
+    "SmgOsXu3aMHgxBXolOiHFEZBCp229RYIos4FDwhPU/f6xBNo80FLMwGmlSnPXxLk\n"
+    "svssT/wDosQw5HBVmp+bIyTCRziCnooQHOgTWlA8LESn5t+RtbbiOnaT2RnFuBCi\n"
+    "+CfwBJY4Qo+vM5+07wIDAQAB\n"
+    "-----END PUBLIC KEY-----\n";
+
+static long long monotonic_ms() {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<long long>(now.tv_sec) * 1000 +
+           static_cast<long long>(now.tv_nsec) / 1000000;
+}
+
+struct ResolveJob {
+    const char* host;
+    const char* port;
+    struct addrinfo* result;
+    std::atomic<int> done;
+};
+
+static void* resolve_thread(void* argument) {
+    ResolveJob* job = static_cast<ResolveJob*>(argument);
+    struct addrinfo hints;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    job->result = nullptr;
+    if (getaddrinfo(job->host, job->port, &hints, &job->result) != 0)
+        job->result = nullptr;
+    job->done.store(1);
+    return nullptr;
+}
+
+/* getaddrinfo() cannot be cancelled; leak the detached job on timeout. */
+static struct addrinfo* resolve_with_timeout(const char* host,
+                                             const char* port,
+                                             int timeout_ms) {
+    ResolveJob* job = new ResolveJob{host, port, nullptr, 0};
+    if (job == nullptr)
+        return nullptr;
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, resolve_thread, job) != 0) {
+        delete job;
+        return nullptr;
+    }
+    pthread_detach(thread);
+    const long long deadline = monotonic_ms() + timeout_ms;
+    while (!job->done.load() && monotonic_ms() < deadline)
+        usleep(5000);
+    if (!job->done.load())
+        return nullptr;
+    struct addrinfo* result = job->result;
+    delete job;
+    return result;
+}
+
+static int tcp_connect_timeout(const char* host, const char* port,
+                               int timeout_ms) {
+    struct addrinfo hints;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* addresses = resolve_with_timeout(host, port, timeout_ms);
+    if (addresses == nullptr)
+        return -1;
+    int connected_fd = -1;
+    for (struct addrinfo* entry = addresses; entry && connected_fd < 0;
+         entry = entry->ai_next) {
+        const int fd = socket(entry->ai_family, entry->ai_socktype, 0);
+        if (fd < 0)
+            continue;
+        const int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            close(fd);
+            continue;
+        }
+        int result = connect(fd, entry->ai_addr, entry->ai_addrlen);
+        if (result != 0 && errno == EINPROGRESS) {
+            struct pollfd poller;
+            poller.fd = fd;
+            poller.events = POLLOUT;
+            poller.revents = 0;
+            int poll_result;
+            do {
+                poll_result = poll(&poller, 1, timeout_ms);
+            } while (poll_result < 0 && errno == EINTR);
+            if (poll_result > 0) {
+                int socket_error = 0;
+                socklen_t length = sizeof(socket_error);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error,
+                               &length) == 0 &&
+                    socket_error == 0)
+                    result = 0;
+            }
+        }
+        if (result == 0) {
+            (void)fcntl(fd, F_SETFL, flags);
+            connected_fd = fd;
+        } else {
+            close(fd);
+        }
+    }
+    freeaddrinfo(addresses);
+    return connected_fd;
+}
+
+static unsigned int load_system_ca(mbedtls_x509_crt* chain) {
+    unsigned int loaded = 0;
+    DIR* dir = opendir("/system/etc/security/cacerts");
+    if (!dir)
+        return 0;
+    while (struct dirent* entry = readdir(dir)) {
+        if (entry->d_name[0] == '.')
+            continue;
+        char path[512];
+        std::snprintf(path, sizeof(path), "/system/etc/security/cacerts/%s",
+                      entry->d_name);
+        if (mbedtls_x509_crt_parse_file(chain, path) == 0)
+            ++loaded;
+    }
+    closedir(dir);
+    return loaded;
+}
+
+static bool dechunk(const std::string& in, std::string* out) {
+    size_t pos = 0;
+    out->clear();
+    while (pos < in.size()) {
+        const size_t eol = in.find("\r\n", pos);
+        if (eol == std::string::npos)
+            return false;
+        const std::string line = in.substr(pos, eol - pos);
+        char* endptr = nullptr;
+        errno = 0;
+        const unsigned long length = std::strtoul(line.c_str(), &endptr, 16);
+        if (errno != 0 || endptr == line.c_str() ||
+            (*endptr != '\0' && *endptr != ';'))
+            return false;
+        pos = eol + 2;
+        if (length == 0)
+            return true;
+        if (length > in.size() - pos)
+            return false;
+        out->append(in, pos, length);
+        pos += length;
+        if (in.size() - pos < 2 || in[pos] != '\r' || in[pos + 1] != '\n')
+            return false;
+        pos += 2;
+    }
+    return true;
+}
+
+static bool has_header_value(const std::string& header, const char* name,
+                             const char* value) {
+    std::string lower;
+    lower.reserve(header.size());
+    for (const unsigned char ch : header)
+        lower.push_back(static_cast<char>(std::tolower(ch)));
+    std::string needle = std::string(name) + ": " + std::string(value);
+    for (char& ch : needle)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return lower.find(needle) != std::string::npos;
+}
+
+static bool https_post(const char* host, const std::string& path,
+                       const std::string& form, std::string* body) {
+    mbedtls_net_context server;
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    mbedtls_x509_crt ca;
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_net_init(&server);
+    mbedtls_ssl_init(&ssl);
+    mbedtls_ssl_config_init(&conf);
+    mbedtls_x509_crt_init(&ca);
+    mbedtls_entropy_init(&entropy);
+    mbedtls_ctr_drbg_init(&drbg);
+
+    bool ok_result = false;
+    bool handshake_done = false;
+    const unsigned char personal[] = "zskernel-t3";
+
+    if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+                              personal, sizeof(personal) - 1) != 0)
+        goto out;
+    if (load_system_ca(&ca) == 0 || ca.version == 0)
+        goto out;
+    if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
+                                    MBEDTLS_SSL_TRANSPORT_STREAM,
+                                    MBEDTLS_SSL_PRESET_DEFAULT) != 0)
+        goto out;
+    mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+    mbedtls_ssl_conf_ca_chain(&conf, &ca, nullptr);
+    if (mbedtls_ssl_setup(&ssl, &conf) != 0)
+        goto out;
+    if (mbedtls_ssl_set_hostname(&ssl, host) != 0)
+        goto out;
+    {
+        const int fd = tcp_connect_timeout(host, "443", 3000);
+        if (fd < 0)
+            goto out;
+        server.fd = fd;
+    }
+    {
+        struct timeval timeout;
+        timeout.tv_sec = 4;
+        timeout.tv_usec = 0;
+        (void)setsockopt(server.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout));
+        (void)setsockopt(server.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                         sizeof(timeout));
+    }
+    mbedtls_ssl_set_bio(&ssl, &server, mbedtls_net_send, mbedtls_net_recv,
+                        nullptr);
+    {
+        const long long deadline = monotonic_ms() + 5000;
+        for (;;) {
+            const int result = mbedtls_ssl_handshake(&ssl);
+            if (result == 0) {
+                handshake_done = true;
+                break;
+            }
+            if (result != MBEDTLS_ERR_SSL_WANT_READ &&
+                result != MBEDTLS_ERR_SSL_WANT_WRITE)
+                break;
+            if (monotonic_ms() > deadline)
+                break;
+        }
+        if (!handshake_done)
+            goto out;
+    }
+
+    {
+        char header[640];
+        const int length =
+            std::snprintf(header, sizeof(header),
+                          "POST %s HTTP/1.1\r\nHost: %s\r\n"
+                          "User-Agent: Dalvik/2.1.0 (Linux; U; Android 15)\r\n"
+                          "Accept: */*\r\nAccept-Encoding: identity\r\n"
+                          "Content-Type: application/x-www-form-urlencoded\r\n"
+                          "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                          path.c_str(), host, form.size());
+        if (length <= 0 || length >= int(sizeof(header)))
+            goto out;
+        std::string request(header, size_t(length));
+        request.append(form);
+        size_t sent = 0;
+        const long long deadline = monotonic_ms() + 6000;
+        while (sent < request.size()) {
+            const int written = mbedtls_ssl_write(
+                &ssl, reinterpret_cast<const unsigned char*>(request.data()) +
+                          sent,
+                request.size() - sent);
+            if (written > 0) {
+                sent += size_t(written);
+                continue;
+            }
+            if (written == MBEDTLS_ERR_SSL_WANT_READ ||
+                written == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                if (monotonic_ms() > deadline)
+                    break;
+                continue;
+            }
+            break;
+        }
+        if (sent != request.size())
+            goto out;
+    }
+
+    {
+        std::string response;
+        unsigned char buffer[2048];
+        const long long deadline = monotonic_ms() + 8000;
+        for (;;) {
+            const int got = mbedtls_ssl_read(&ssl, buffer, sizeof(buffer));
+            if (got == MBEDTLS_ERR_SSL_WANT_READ ||
+                got == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                if (monotonic_ms() > deadline)
+                    break;
+                continue;
+            }
+            if (got <= 0)
+                break;
+            response.append(reinterpret_cast<const char*>(buffer),
+                            size_t(got));
+            if (response.size() > 512u * 1024u)
+                goto out;
+        }
+        if (response.empty())
+            goto out;
+        if (response.compare(0, 12, "HTTP/1.1 200") != 0 &&
+            response.compare(0, 12, "HTTP/1.0 200") != 0)
+            goto out;
+        const size_t header_end = response.find("\r\n\r\n");
+        if (header_end == std::string::npos)
+            goto out;
+        const std::string headers = response.substr(0, header_end);
+        const std::string payload = response.substr(header_end + 4);
+        if (has_header_value(headers, "Transfer-Encoding", "chunked")) {
+            if (!dechunk(payload, body))
+                goto out;
+        } else {
+            *body = payload;
+        }
+        ok_result = true;
+    }
+
+out:
+    if (handshake_done)
+        mbedtls_ssl_close_notify(&ssl);
+    mbedtls_net_free(&server);
+    mbedtls_ssl_free(&ssl);
+    mbedtls_ssl_config_free(&conf);
+    mbedtls_x509_crt_free(&ca);
+    mbedtls_ctr_drbg_free(&drbg);
+    mbedtls_entropy_free(&entropy);
+    return ok_result;
+}
+
+static std::string base64_encode(const unsigned char* input, size_t length) {
+    static const char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((length + 2) / 3) * 4);
+    for (size_t i = 0; i < length; i += 3) {
+        const unsigned int a = input[i];
+        const unsigned int b = i + 1 < length ? input[i + 1] : 0;
+        const unsigned int c = i + 2 < length ? input[i + 2] : 0;
+        const unsigned int value = (a << 16) | (b << 8) | c;
+        out.push_back(alphabet[(value >> 18) & 63]);
+        out.push_back(alphabet[(value >> 12) & 63]);
+        out.push_back(i + 1 < length ? alphabet[(value >> 6) & 63] : '=');
+        out.push_back(i + 2 < length ? alphabet[value & 63] : '=');
+    }
+    return out;
+}
+
+static int base64_digit(char ch) {
+    if (ch >= 'A' && ch <= 'Z')
+        return ch - 'A';
+    if (ch >= 'a' && ch <= 'z')
+        return ch - 'a' + 26;
+    if (ch >= '0' && ch <= '9')
+        return ch - '0' + 52;
+    if (ch == '+')
+        return 62;
+    if (ch == '/')
+        return 63;
+    return -1;
+}
+
+static bool base64_decode(const std::string& text,
+                          std::vector<unsigned char>* out) {
+    out->clear();
+    std::string clean;
+    clean.reserve(text.size());
+    for (const unsigned char ch : text) {
+        if (!std::isspace(ch))
+            clean.push_back(static_cast<char>(ch));
+    }
+    if (clean.empty() || clean.size() % 4 != 0)
+        return false;
+    out->reserve(clean.size() / 4 * 3);
+    for (size_t i = 0; i < clean.size(); i += 4) {
+        const bool pad2 = clean[i + 2] == '=';
+        const bool pad3 = clean[i + 3] == '=';
+        if ((pad2 || pad3) && i + 4 != clean.size())
+            return false;
+        if (pad2 && !pad3)
+            return false;
+        const int a = base64_digit(clean[i]);
+        const int b = base64_digit(clean[i + 1]);
+        const int c = pad2 ? 0 : base64_digit(clean[i + 2]);
+        const int d = pad3 ? 0 : base64_digit(clean[i + 3]);
+        if (a < 0 || b < 0 || c < 0 || d < 0)
+            return false;
+        const unsigned int value =
+            (unsigned(a) << 18) | (unsigned(b) << 12) |
+            (unsigned(c) << 6) | unsigned(d);
+        out->push_back(static_cast<unsigned char>((value >> 16) & 255));
+        if (!pad2)
+            out->push_back(static_cast<unsigned char>((value >> 8) & 255));
+        if (!pad3)
+            out->push_back(static_cast<unsigned char>(value & 255));
+    }
+    return true;
+}
+
+static std::string url_encode(const std::string& value) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(value.size() * 2);
+    for (const unsigned char ch : value) {
+        if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~')
+            out.push_back(static_cast<char>(ch));
+        else {
+            out.push_back('%');
+            out.push_back(hex[(ch >> 4) & 15]);
+            out.push_back(hex[ch & 15]);
+        }
+    }
+    return out;
+}
+
+static bool rsa_encrypt_base64(mbedtls_pk_context* pk,
+                               mbedtls_ctr_drbg_context* drbg,
+                               const std::string& plain,
+                               std::string* encoded) {
+    unsigned char encrypted[512];
+    size_t encrypted_length = 0;
+    if (mbedtls_pk_encrypt(pk,
+                           reinterpret_cast<const unsigned char*>(plain.data()),
+                           plain.size(), encrypted, &encrypted_length,
+                           sizeof(encrypted), mbedtls_ctr_drbg_random,
+                           drbg) != 0)
+        return false;
+    *encoded = base64_encode(encrypted, encrypted_length);
+    return true;
+}
+
+static bool rsa_decrypt_base64(mbedtls_pk_context* pk,
+                               const std::string& encoded,
+                               std::string* plain) {
+    std::vector<unsigned char> cipher;
+    if (!base64_decode(encoded, &cipher))
+        return false;
+    mbedtls_rsa_context* rsa = mbedtls_pk_rsa(*pk);
+    if (rsa == nullptr)
+        return false;
+    const size_t block_size = mbedtls_pk_get_len(pk);
+    if (block_size < 64 || block_size > 512 || cipher.empty() ||
+        cipher.size() % block_size != 0)
+        return false;
+    plain->clear();
+    for (size_t offset = 0; offset < cipher.size(); offset += block_size) {
+        unsigned char decrypted[512];
+        if (mbedtls_rsa_public(rsa, cipher.data() + offset, decrypted) != 0)
+            return false;
+        /* The console encrypts responses with its private key; opening them
+         * with the public exponent yields a PKCS#1 v1.5 block. */
+        if (decrypted[0] != 0 || (decrypted[1] != 1 && decrypted[1] != 2))
+            return false;
+        size_t end = 2;
+        while (end < block_size && decrypted[end] != 0)
+            ++end;
+        if (end >= block_size)
+            return false;
+        plain->append(reinterpret_cast<const char*>(decrypted) + end + 1,
+                      block_size - end - 1);
+    }
+    return true;
+}
+
+static bool append_utf8(unsigned int codepoint, std::string* out) {
+    if (codepoint <= 0x7f) {
+        out->push_back(static_cast<char>(codepoint));
+    } else if (codepoint <= 0x7ff) {
+        out->push_back(static_cast<char>(0xc0 | (codepoint >> 6)));
+        out->push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+    } else if (codepoint <= 0xffff) {
+        if (codepoint >= 0xd800 && codepoint <= 0xdfff)
+            return false;
+        out->push_back(static_cast<char>(0xe0 | (codepoint >> 12)));
+        out->push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+        out->push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+    } else if (codepoint <= 0x10ffff) {
+        out->push_back(static_cast<char>(0xf0 | (codepoint >> 18)));
+        out->push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3f)));
+        out->push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3f)));
+        out->push_back(static_cast<char>(0x80 | (codepoint & 0x3f)));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static int hex_nibble(char ch) {
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
+}
+
+struct JsonParser {
+    const char* pos;
+    const char* end;
+
+    void whitespace() {
+        while (pos < end &&
+               (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n'))
+            ++pos;
+    }
+
+    bool string(std::string* out) {
+        whitespace();
+        if (pos >= end || *pos != '"')
+            return false;
+        ++pos;
+        out->clear();
+        while (pos < end) {
+            const unsigned char ch = static_cast<unsigned char>(*pos++);
+            if (ch == '"')
+                return true;
+            if (ch < 0x20)
+                return false;
+            if (ch != '\\') {
+                out->push_back(static_cast<char>(ch));
+                continue;
+            }
+            if (pos >= end)
+                return false;
+            const char escape = *pos++;
+            switch (escape) {
+            case '"': case '\\': case '/': out->push_back(escape); break;
+            case 'b': out->push_back('\b'); break;
+            case 'f': out->push_back('\f'); break;
+            case 'n': out->push_back('\n'); break;
+            case 'r': out->push_back('\r'); break;
+            case 't': out->push_back('\t'); break;
+            case 'u': {
+                if (end - pos < 4)
+                    return false;
+                unsigned int codepoint = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const int digit = hex_nibble(pos[i]);
+                    if (digit < 0)
+                        return false;
+                    codepoint = (codepoint << 4) | unsigned(digit);
+                }
+                pos += 4;
+                if (codepoint >= 0xd800 && codepoint <= 0xdbff) {
+                    if (end - pos < 6 || pos[0] != '\\' || pos[1] != 'u')
+                        return false;
+                    pos += 2;
+                    unsigned int low = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const int digit = hex_nibble(pos[i]);
+                        if (digit < 0)
+                            return false;
+                        low = (low << 4) | unsigned(digit);
+                    }
+                    pos += 4;
+                    if (low < 0xdc00 || low > 0xdfff)
+                        return false;
+                    codepoint =
+                        0x10000 + ((codepoint - 0xd800) << 10) + (low - 0xdc00);
+                }
+                if (!append_utf8(codepoint, out))
+                    return false;
+                break;
+            }
+            default: return false;
+            }
+        }
+        return false;
+    }
+
+    bool value(int depth = 0) {
+        if (depth > 12)
+            return false;
+        whitespace();
+        if (pos >= end)
+            return false;
+        if (*pos == '"') {
+            std::string ignored;
+            return string(&ignored);
+        }
+        if (*pos == '{') {
+            ++pos;
+            whitespace();
+            if (pos < end && *pos == '}') {
+                ++pos;
+                return true;
+            }
+            for (;;) {
+                std::string ignored;
+                if (!string(&ignored))
+                    return false;
+                whitespace();
+                if (pos >= end || *pos != ':')
+                    return false;
+                ++pos;
+                if (!value(depth + 1))
+                    return false;
+                whitespace();
+                if (pos < end && *pos == ',') {
+                    ++pos;
+                    continue;
+                }
+                if (pos < end && *pos == '}') {
+                    ++pos;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (*pos == '[') {
+            ++pos;
+            whitespace();
+            if (pos < end && *pos == ']') {
+                ++pos;
+                return true;
+            }
+            for (;;) {
+                if (!value(depth + 1))
+                    return false;
+                whitespace();
+                if (pos < end && *pos == ',') {
+                    ++pos;
+                    continue;
+                }
+                if (pos < end && *pos == ']') {
+                    ++pos;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (end - pos >= 4 && std::memcmp(pos, "true", 4) == 0) {
+            pos += 4;
+            return true;
+        }
+        if (end - pos >= 5 && std::memcmp(pos, "false", 5) == 0) {
+            pos += 5;
+            return true;
+        }
+        if (end - pos >= 4 && std::memcmp(pos, "null", 4) == 0) {
+            pos += 4;
+            return true;
+        }
+        if (*pos == '-')
+            ++pos;
+        const char* start = pos;
+        while (pos < end &&
+               ((*pos >= '0' && *pos <= '9') || *pos == '.' || *pos == 'e' ||
+                *pos == 'E' || *pos == '+' || *pos == '-'))
+            ++pos;
+        return pos != start;
+    }
+};
+
+struct T3Reply {
+    int code = 0;
+    std::string msg;
+};
+
+static bool parse_reply(const std::string& text, T3Reply* reply) {
+    JsonParser parser{text.data(), text.data() + text.size()};
+    parser.whitespace();
+    if (parser.pos >= parser.end || *parser.pos != '{')
+        return false;
+    ++parser.pos;
+    bool have_code = false;
+    bool have_msg = false;
+    parser.whitespace();
+    if (parser.pos < parser.end && *parser.pos == '}') {
+        ++parser.pos;
+    } else {
+        for (;;) {
+            std::string key;
+            if (!parser.string(&key))
+                return false;
+            parser.whitespace();
+            if (parser.pos >= parser.end || *parser.pos != ':')
+                return false;
+            ++parser.pos;
+            parser.whitespace();
+            if (key == "code") {
+                if (parser.pos >= parser.end ||
+                    !std::isdigit(static_cast<unsigned char>(*parser.pos)))
+                    return false;
+                int value = 0;
+                while (parser.pos < parser.end &&
+                       std::isdigit(static_cast<unsigned char>(*parser.pos))) {
+                    value = value * 10 + (*parser.pos++ - '0');
+                    if (value > 1000000)
+                        return false;
+                }
+                reply->code = value;
+                have_code = true;
+            } else if (key == "msg") {
+                if (!parser.string(&reply->msg))
+                    return false;
+                have_msg = true;
+            } else if (!parser.value()) {
+                return false;
+            }
+            parser.whitespace();
+            if (parser.pos < parser.end && *parser.pos == ',') {
+                ++parser.pos;
+                continue;
+            }
+            if (parser.pos < parser.end && *parser.pos == '}') {
+                ++parser.pos;
+                break;
+            }
+            return false;
+        }
+    }
+    parser.whitespace();
+    return have_code && have_msg && parser.pos == parser.end;
+}
+
+static bool t3_request(const char* code, int* preferred_server,
+                       std::string* value, std::string* error) {
+    mbedtls_pk_context pk;
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_pk_init(&pk);
+    mbedtls_entropy_init(&entropy);
+    mbedtls_ctr_drbg_init(&drbg);
+    bool ok = false;
+    bool crypto_ready = false;
+    if (mbedtls_pk_parse_public_key(
+            &pk, reinterpret_cast<const unsigned char*>(kPublicKeyPem),
+            std::strlen(kPublicKeyPem) + 1) != 0)
+        goto out;
+    {
+        const unsigned char personal[] = "zskernel-t3-encrypt";
+        if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+                                  personal, sizeof(personal) - 1) != 0)
+            goto out;
+    }
+    crypto_ready = true;
+    {
+        const std::string timestamp = std::to_string(std::time(nullptr));
+        std::string encrypted_time;
+        if (!rsa_encrypt_base64(&pk, &drbg, timestamp, &encrypted_time))
+            goto out;
+        const std::string canonical =
+            "t=" + encrypted_time + "&" + std::string(kAppKey);
+        unsigned char digest[16];
+        if (mbedtls_md5(
+                reinterpret_cast<const unsigned char*>(canonical.data()),
+                canonical.size(), digest) != 0)
+            goto out;
+        static const char hex[] = "0123456789abcdef";
+        std::string digest_hex;
+        digest_hex.reserve(32);
+        for (const unsigned char byte : digest) {
+            digest_hex.push_back(hex[byte >> 4]);
+            digest_hex.push_back(hex[byte & 15]);
+        }
+        std::string encrypted_signature;
+        if (!rsa_encrypt_base64(&pk, &drbg, digest_hex,
+                                &encrypted_signature))
+            goto out;
+        const std::string form = "t=" + url_encode(encrypted_time) +
+                                 "&s=" + url_encode(encrypted_signature);
+
+        for (size_t attempt = 0; attempt < kServerCount; ++attempt) {
+            const size_t index =
+                (size_t(*preferred_server) + attempt) % kServerCount;
+            const std::string path = std::string("/") + code;
+            std::string response;
+            if (!https_post(kServerPool[index], path, form, &response))
+                continue;
+            std::string decoded;
+            if (!rsa_decrypt_base64(&pk, response, &decoded))
+                continue;
+            T3Reply reply;
+            if (!parse_reply(decoded, &reply))
+                continue;
+            if (reply.code != 200) {
+                *error = reply.msg.empty() ? "服务器拒绝请求" : reply.msg;
+                goto out;
+            }
+            *preferred_server = int(index);
+            *value = reply.msg;
+            ok = true;
+            goto out;
+        }
+        *error = "无法连接T3验证服务器";
+    }
+
+out:
+    if (crypto_ready)
+        mbedtls_ctr_drbg_free(&drbg);
+    mbedtls_entropy_free(&entropy);
+    mbedtls_pk_free(&pk);
+    return ok;
+}
+
+}  // namespace
+
+T3Content t3_fetch_content() {
+    T3Content content;
+    int preferred_server = 0;
+    content.version_ok = t3_request(kVersionCode, &preferred_server,
+                                    &content.latest_version,
+                                    &content.version_error);
+    /* Do not make a failing check wait through a second full pool scan. */
+    if (!content.version_ok)
+        return content;
+    content.notice_ok = t3_request(kNoticeCode, &preferred_server,
+                                   &content.notice, &content.notice_error);
+    return content;
+}
