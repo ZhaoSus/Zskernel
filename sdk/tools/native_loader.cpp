@@ -501,18 +501,6 @@ static bool check_version(const T3Content& content) {
         err("驱动版本验证失败,版本号格式无效!");
         return false;
     }
-    if (!g_quiet) {
-        if (content.notice_ok) {
-            if (!content.notice.empty()) {
-                std::printf("\n%s[公告]%s %s%s%s\n", kCyan, kReset,
-                            kYellow, content.notice.c_str(), kReset);
-            } else {
-                info("暂无公告");
-            }
-        } else {
-            warn("公告获取失败,不影响版本检查");
-        }
-    }
     if (compare_version(kT3ClientVersion, content.latest_version) > 0) {
         if (!g_quiet) {
             std::printf("%s[-] 当前版本: %s  最新版本: %s%s\n",
@@ -523,9 +511,18 @@ static bool check_version(const T3Content& content) {
         return false;
     }
     if (!g_quiet) {
-        std::printf("%s[√] 驱动版本验证通过! 当前 %s, 最新 %s%s\n",
-                    kGreen, kT3ClientVersion,
-                    content.latest_version.c_str(), kReset);
+        std::printf("%s[√] 驱动版本验证通过,当前已是最新版本!%s\n",
+                    kGreen, kReset);
+        if (content.notice_ok) {
+            if (!content.notice.empty()) {
+                std::printf("\n%s[*]公告：%s\n\n%s%s%s\n", kCyan, kReset,
+                            kYellow, content.notice.c_str(), kReset);
+            } else {
+                info("暂无公告");
+            }
+        } else {
+            warn("公告获取失败,不影响版本检查");
+        }
     }
     return true;
 }
@@ -1360,7 +1357,7 @@ int main(int argc, char** argv) {
     }
 
     if (!g_quiet)
-        std::printf("%s[-] 正在从T3服务器获取公告并验证驱动版本请稍后...%s\n",
+        std::printf("%s[-] 正在向服务器验证驱动版本请稍后...%s\n",
                     kMagenta, kReset);
     const T3Content t3_content = t3_fetch_content();
     if (!check_version(t3_content))
