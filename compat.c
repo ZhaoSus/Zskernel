@@ -65,6 +65,7 @@ struct task_struct *(*dfm_pid_task)(struct pid *pid, enum pid_type type);
 unsigned long (*dfm_get_wchan)(struct task_struct *p);
 void (*dfm_synchronize_rcu_tasks)(void);
 void (*dfm___flush_dcache_area)(void *, size_t);
+__typeof__(&xas_find_marked) dfm_xas_find_marked;
 struct file *(*dfm_fget_task)(struct task_struct *, unsigned int);
 void *(*dfm_sock_from_file)(void *, void *);
 int (*dfm_init_srcu_struct)(struct srcu_struct *);
@@ -160,6 +161,10 @@ int dfm_compat_init(void)
 	 * resolve it at runtime instead of referencing it at compile time. */
 	dfm___flush_dcache_area =
 		(void *)dfm_kallsyms_lookup_name("__flush_dcache_area");
+	/* Optional: KGSL syncsource prediction needs this export, which some
+	 * 5.15 vendor kernels trim.  Resolve it without a direct import. */
+	dfm_xas_find_marked =
+		(void *)dfm_kallsyms_lookup_name("xas_find_marked");
 	dfm_fget_task = (void *)dfm_kallsyms_lookup_name("fget_task");
 	dfm_sock_from_file = (void *)dfm_kallsyms_lookup_name("sock_from_file");
 	/* Optional: direct-channel gyro uses it to read/write target ashmem. */
