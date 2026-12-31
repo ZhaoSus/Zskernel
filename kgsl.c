@@ -1138,10 +1138,13 @@ static int kgsl_find_lowest_free_once(struct idr *idr, u32 min_id,
     unsigned int attempt;
     int ret = 0;
 
+    if (!dfm_xas_find_marked)
+        return -EOPNOTSUPP;
+
     rcu_read_lock();
     for (attempt = 0; attempt < KGSL_SYNCSOURCE_XAS_RETRIES; attempt++) {
-        entry = xas_find_marked(&xas, (unsigned long)INT_MAX,
-                                XA_FREE_MARK);
+        entry = dfm_xas_find_marked(&xas, (unsigned long)INT_MAX,
+                                    XA_FREE_MARK);
         if (!xas_retry(&xas, entry))
             break;
     }
