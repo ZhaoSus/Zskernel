@@ -12,6 +12,7 @@
 #include <linux/pid.h>
 #include <linux/task_work.h>
 #include <linux/uidgid.h>
+#include <linux/xarray.h>
 #include <asm/pgtable.h>
 #include <asm/fixmap.h>
 
@@ -76,6 +77,8 @@ extern struct task_struct *(*dfm_pid_task)(struct pid *pid,
 extern void (*dfm_synchronize_rcu_tasks)(void);
 /* Optional cache-maintenance entry points (names differ across KMI backports). */
 extern void (*dfm___flush_dcache_area)(void *addr, size_t size);
+/* Optional: vendor kernels may trim this XArray export. */
+extern __typeof__(&xas_find_marked) dfm_xas_find_marked;
 /* Optional symbols used by newer features; when absent the feature returns
  * -EOPNOTSUPP instead of failing the whole module load. */
 struct file;
