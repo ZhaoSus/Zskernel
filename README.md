@@ -25,7 +25,7 @@ version is found. A newer remote version stops the load; the same or an older
 remote version continues. A network or malformed-response failure also stops
 the load.
 
-The remote version follows the loader product version, currently `3.1`.
+The remote version follows the loader product version, currently `3.2`.
 `kT3ClientVersion` in `sdk/tools/native_loader.cpp`, `DFM_MODULE_VERSION` in
 `dfm_module.h`, and the CMake SDK package version must match the T3 console.
 Increase them together on every release. The T3 program credentials live in
