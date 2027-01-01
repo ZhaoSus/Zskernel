@@ -669,6 +669,9 @@ static int resolve_backend(void)
 {
     unsigned int i;
     if (hooks_ready) return 0;
+    /* The PTE teardown drains synchronize_srcu through the runtime pointer;
+     * do not expose the hooks when that optional symbol is unavailable. */
+    if (!dfm_synchronize_srcu) return -EOPNOTSUPP;
     preserve_user_fpsimd = (void *)symbol("fpsimd_signal_preserve_current_state");
     sync_user_fpsimd = NULL;
     if (!preserve_user_fpsimd) {
@@ -766,7 +769,11 @@ static void remove_hooks(void)
     if (exit_registered) tracepoint_probe_unregister(exit_trace, task_exit, NULL);
     if (sys_registered) tracepoint_probe_unregister(sys_trace, sys_enter, NULL);
     if (signal_registered) tracepoint_probe_unregister(signal_trace, signal_deliver, NULL);
-    tracepoint_synchronize_unregister();
+    /* The header inline captures a direct synchronize_srcu() call before
+     * compat.h can redirect it. Drain through the resolved pointer instead;
+     * this is the same tracepoint_srcu + regular RCU grace period pair. */
+    dfm_synchronize_srcu(&tracepoint_srcu);
+    synchronize_rcu();
     if (step_registered) step_register_call(false);
     fork_registered = exit_registered = sys_registered = signal_registered = false;
     step_registered = hooks_ready = false;
