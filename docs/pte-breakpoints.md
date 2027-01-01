@@ -57,12 +57,13 @@ GPR tracing. These are snapshots before the original instruction executes.
 The fault handler synchronizes current's user FP state outside the PTE/state
 spinlock, using fpsimd_signal_preserve_current_state on legacy kernels or the
 fpsimd_preserve_current_state + fpsimd_sync_from_effective_state pair on newer
-kernels. This includes lazy CPU ownership and the low-128-bit view of saved
-SVE/SME state; raw thread cache copies are not accepted as live vector snapshots.
-If the synchronization helper(s) or hardware support are absent, fp_status is
-EOPNOTSUPP. A session change during synchronization reports ESTALE for the vector
-fields. The recorder is read-only unless persistent rules are configured. Full SVE/SME scalable
-registers, predicates, ZA and FPMR are not part of this ABI.
+kernels. If neither pair is available, it can borrow the live low-128-bit view
+inside kernel-mode NEON on supported kernels. A foreign saved view reports
+EAGAIN; missing hardware or a safe capture path reports EOPNOTSUPP. A session
+change during synchronization reports ESTALE. INFO_FPSIMD advertises the capture
+path; vector and control rules additionally require the write helpers. The
+recorder is read-only unless persistent rules are configured. Full SVE/SME
+scalable registers, predicates, ZA and FPMR are not part of this ABI.
 The capability bit advertises the ABI, not backend availability or exact module
 commit. INFO is read-only; it does not install fault hooks.
 

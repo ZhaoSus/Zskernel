@@ -119,6 +119,17 @@ static struct user_fpsimd_state live_fp;
 static bool supports_fp = true;
 static int preserve_calls;
 static bool system_supports_fpsimd(void) { return supports_fp; }
+/* Model the live-register fallback separately from the legacy save helpers. */
+static bool fallback_fp_ready;
+static int fallback_fp_calls;
+static bool dfm_fpsimd_fallback_ready(void) { return fallback_fp_ready; }
+static int dfm_read_live_fpsimd(struct user_fpsimd_state *out)
+{
+    if (!fallback_fp_ready) return -EOPNOTSUPP;
+    ++fallback_fp_calls;
+    *out = live_fp;
+    return 0;
+}
 static void preserve_mock(void) {
     ++preserve_calls;
     current->thread.uw.fpsimd_state = live_fp;
@@ -273,6 +284,7 @@ static void reset(void)
     preserve_calls = 0; supports_fp = true; preserve_user_fpsimd = preserve_mock;
     sync_user_fpsimd = NULL; sync_calls = 0;
     flush_user_fpsimd=flush_fp_mock;update_user_fpsimd=update_fp_mock;
+    fallback_fp_ready=false; fallback_fp_calls=0;
     assert(!srcu_readers && !bh_depth && !control_lock);
     syncs=flush_calls=update_calls=0;fp_foreign=false;ptrace_capable=true;systemui_delegated=false;
     update_saved_only=false;on_sync=NULL;
@@ -461,6 +473,55 @@ static void predicate_rules(bool saved_only)
     assert(regs.regs[1]==123 && regs.regs[0]==rule.x[0]);cancel_current(&regs);
     puts("PTE X0 predicate passed: matches write, other objects unchanged, masked vectors and no-FP GPR rules");
 }
+static void fallback_fpsimd(void)
+{
+    struct user_fpsimd_state got, before;
+    struct dfm_pte_rule rule = { .address=PAGE_SIZE, .x_mask=1U, .q_mask=1U,
+        .flags=DFM_PTE_RULE_FPCR | DFM_PTE_RULE_FPSR };
+    struct dfm_pte_rules_req req = { .abi_version=DFM_PTE_RULES_ABI_VERSION,
+        .generation=1, .rules=(uintptr_t)&rule, .count=1 };
+
+    reset();
+    preserve_user_fpsimd=NULL;
+    fallback_fp_ready=true;
+    assert(fpsimd_capture_ready() && fpsimd_write_ready());
+    before=live_fp;
+    assert(!capture_fpsimd(&got) && !memcmp(&got,&before,sizeof(got)));
+    assert(!preserve_calls && fallback_fp_calls==1);
+
+    rule.x[0]=123;
+    rule.q[0][0]=0x1111222233334444ULL;
+    rule.q[0][1]=0x5555666677778888ULL;
+    rule.fpcr=0x00400000; rule.fpsr=2;
+    assert(!dfm_pte_rules(state.owner,&req));
+    regs.regs[0]=42;
+    assert(handle_fault(regs.pc,syndrome,&regs));
+    el0_restore_mock();
+    {
+        const struct dfm_pte_record *record=&state.snapshot.records[0];
+        assert(record->patch_status==DFM_PTE_PATCH_APPLIED);
+        assert(!record->fp_status && !memcmp(record->q,before.vregs,sizeof(record->q)));
+        assert(record->fpcr==before.fpcr && record->fpsr==before.fpsr);
+        assert(regs.regs[0]==rule.x[0] && live_fp.fpcr==rule.fpcr && live_fp.fpsr==rule.fpsr);
+        assert(!memcmp(&live_fp.vregs[0],rule.q[0],16) && preserve_calls==0);
+    }
+    cancel_current(&regs);
+    assert(!preserve_calls && fallback_fp_calls==2);
+
+    /* Capture can remain available while persistent writes need their own helpers. */
+    update_user_fpsimd=NULL;
+    assert(fpsimd_capture_ready() && !fpsimd_write_ready());
+    assert(dfm_pte_rules(state.owner,&req)==-EOPNOTSUPP);
+    update_user_fpsimd=update_fp_mock;
+    flush_user_fpsimd=NULL;
+    assert(fpsimd_capture_ready() && !fpsimd_write_ready());
+    flush_user_fpsimd=flush_fp_mock;
+    supports_fp=false;
+    assert(!fpsimd_capture_ready() && !fpsimd_write_ready());
+    supports_fp=true; fallback_fp_ready=false;
+    assert(!fpsimd_capture_ready() && !fpsimd_write_ready());
+    puts("PTE fallback FPSIMD passed: optional capture, vector rules and missing helpers");
+}
 int main(void)
 {
     read_snapshots();
@@ -490,6 +551,7 @@ int main(void)
     }
     assert(step_register_call(true) == 0 && registrations == 1);
     assert(step_register_call(false) == 0 && unregistrations == 1);
+    fallback_fpsimd();
 #ifdef DFM_PTE_SOFTSTEP_KPROBE
     register_result = -EBUSY;
     assert(step_register_call(true) == -EBUSY && registrations == 2);

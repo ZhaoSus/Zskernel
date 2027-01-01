@@ -36,6 +36,7 @@
 #include "abi.h"
 #include "compat.h"
 #include "dfm_log.h"
+#include "fpsimd_compat.h"
 #include "process_mem.h"
 #include "pte_bp.h"
 #include "pte_bp_policy.h"
@@ -294,17 +295,26 @@ NOKPROBE_SYMBOL(softstep_pre);
 static __nocfi int capture_fpsimd(struct user_fpsimd_state *out)
 {
     memset(out, 0, sizeof(*out));
-    if (!preserve_user_fpsimd || !system_supports_fpsimd()) return -EOPNOTSUPP;
+    if (!system_supports_fpsimd()) return -EOPNOTSUPP;
+    if (!preserve_user_fpsimd)
+        /* No symbol dependency on the newest kernels: save through the
+         * architected NEON scope, with encoded FPCR/FPSR accesses. */
+        return dfm_read_live_fpsimd(out);
     preserve_user_fpsimd();
     if (sync_user_fpsimd) sync_user_fpsimd(current);
     memcpy(out, &current->thread.uw.fpsimd_state, sizeof(*out));
     return 0;
 }
 
+static bool fpsimd_capture_ready(void)
+{
+    return system_supports_fpsimd() &&
+           (preserve_user_fpsimd || dfm_fpsimd_fallback_ready());
+}
+
 static bool fpsimd_write_ready(void)
 {
-    return preserve_user_fpsimd && update_user_fpsimd && flush_user_fpsimd &&
-           system_supports_fpsimd();
+    return fpsimd_capture_ready() && update_user_fpsimd && flush_user_fpsimd;
 }
 static __nocfi void commit_fpsimd(const struct user_fpsimd_state *fp)
 {
@@ -805,7 +815,7 @@ long dfm_pte_info(void __user *arg)
     mutex_lock(&control_lock);
     backend_error = resolve_backend();
     req.flags = DFM_PTE_INFO_STEP_WINDOW | (!backend_error ? DFM_PTE_INFO_AVAILABLE : 0);
-    if (preserve_user_fpsimd && system_supports_fpsimd()) req.flags |= DFM_PTE_INFO_FPSIMD;
+    if (fpsimd_capture_ready()) req.flags |= DFM_PTE_INFO_FPSIMD;
     if (!backend_error) req.flags |= DFM_PTE_INFO_WRITE_GPR | DFM_PTE_INFO_MATCH_X0 | DFM_PTE_INFO_PROBABILITY;
     if (fpsimd_write_ready()) req.flags |= DFM_PTE_INFO_WRITE_FPSIMD;
     req.backend_errno = backend_error;
