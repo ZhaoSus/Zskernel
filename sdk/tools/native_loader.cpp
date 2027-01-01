@@ -442,7 +442,7 @@ static bool decode_and_verify(const embedded_module& module,
 /* ---- T3 announcement and version check ---- */
 
 /* Keep in sync with the T3 console version and bump on every release. */
-static constexpr const char* kT3ClientVersion = "3.6";
+static constexpr const char* kT3ClientVersion = "3.7";
 
 /* Strict "major[.minor[.patch]]" parse: digits only, max 9 digits per part. */
 static bool parse_version(const std::string& text, int out[3]) {
@@ -534,8 +534,6 @@ static bool check_version(const T3Content& content) {
 
 static constexpr const char* kLoaderAsset = "ZSDriverLoader.sh";
 static constexpr const char* kLoaderDigestAsset = "ZSDriverLoader.sh.sha256";
-static constexpr const char* kUpdateAttemptEnv =
-    "ZSKERNEL_LOADER_UPDATE_FROM";
 static constexpr size_t kMaxLoaderUpdateBytes = 16u * 1024u * 1024u;
 
 static long long update_monotonic_ms() {
@@ -672,39 +670,136 @@ static bool read_candidate_version(const std::string& path,
     return output.find(expected) != std::string::npos;
 }
 
-static bool update_loader(const std::string& latest_version, char** argv) {
-    if (std::getenv(kUpdateAttemptEnv) != nullptr) {
-        err("自动更新后版本校验仍未通过,已停止以避免重复重启!");
-        return false;
+static constexpr int kDownloadBarWidth = 20;
+static int g_update_percent = -1;
+static int g_update_unknown_tenths = -1;
+static size_t g_update_received = 0;
+static size_t g_update_total = 0;
+static bool g_update_line_open = false;
+static bool g_update_tty = false;
+
+/* Redraw one line in place; stderr/stdout redirection never receives a
+ * carriage-return stream. A final newline closes the line at 100%. */
+static void render_update_progress(size_t received, size_t total) {
+    if (g_quiet)
+        return;
+    g_update_received = received;
+    g_update_total = total;
+    if (!g_update_tty) {
+        /* Captured/piped output gets one finalized row, never carriage returns. */
+        if (total == 0)
+            return;
+        const int percent = received >= total ? 100 : int((received * 100u) / total);
+        if (percent < 100 || g_update_percent == 100)
+            return;
+        g_update_percent = 100;
+        std::printf("%s[-] 下载进度 [%s####################%s] 100%%%s\n",
+                    kYellow, kGreen, kYellow, kReset);
+        std::fflush(stdout);
+        return;
     }
+    if (total == 0) {
+        const int tenths = int((received * 10u) / 1024u);
+        if (tenths == g_update_unknown_tenths)
+            return;
+        g_update_unknown_tenths = tenths;
+        std::printf("\r%s[-] 下载进度 %s%zu.%zu KiB%s", kYellow, kCyan,
+                    received / 1024u, size_t(tenths % 10), kReset);
+        g_update_line_open = true;
+        std::fflush(stdout);
+        return;
+    }
+    int percent = received >= total ? 100 : int((received * 100u) / total);
+    if (percent < 0)
+        percent = 0;
+    if (percent > 100)
+        percent = 100;
+    if (percent == g_update_percent)
+        return;
+    g_update_percent = percent;
+    const size_t filled = size_t(percent) * kDownloadBarWidth / 100u;
+    std::string bar(size_t(kDownloadBarWidth) - filled, '-');
+    bar.insert(0, filled, '#');
+    std::printf("\r%s[-] 下载进度 [%s%s%s] %d%%%s", kYellow, kGreen,
+                bar.c_str(), kYellow, percent, kReset);
+    g_update_line_open = true;
+    std::fflush(stdout);
+    if (percent == 100) {
+        std::putchar('\n');
+        std::fflush(stdout);
+        g_update_line_open = false;
+    }
+}
+
+static void update_progress_callback(size_t received, size_t total, void*) {
+    if (g_quiet)
+        return;
+    /* A provisional total is used only to paint the initial 0% row. */
+    if (g_update_total == 1u && received > 0 && total == 0)
+        g_update_unknown_tenths = -1;
+    render_update_progress(received, total);
+}
+
+static void finish_update_progress() {
+    if (g_quiet)
+        return;
+    if (g_update_line_open) {
+        if (g_update_total != 0) {
+            render_update_progress(g_update_total, g_update_total);
+        } else {
+            /* Chunked response without a declared size: the transfer has now
+             * completed, so finish the row at 100%. */
+            g_update_percent = -1;
+            render_update_progress(1, 1);
+        }
+    } else if (g_update_percent < 100) {
+        g_update_percent = -1;
+        render_update_progress(1, 1);
+    }
+}
+
+static void abandon_update_progress() {
+    if (g_quiet || !g_update_line_open)
+        return;
+    std::putchar('\n');
+    std::fflush(stdout);
+    g_update_line_open = false;
+}
+
+static bool update_loader(const std::string& latest_version) {
     if (!g_quiet) {
-        std::printf("%s[-] 当前版本: %s  最新版本: %s%s\n", kYellow,
-                    kT3ClientVersion, latest_version.c_str(), kReset);
-        std::printf("%s[-] 发现新版本,正在自动更新加载器...%s\n",
-                    kMagenta, kReset);
+        std::printf("%s[-] 发现新版本 %s，正在云更新...%s\n", kMagenta,
+                    latest_version.c_str(), kReset);
+        g_update_percent = -1;
+        g_update_unknown_tenths = -1;
+        g_update_tty = isatty(STDOUT_FILENO) != 0;
+        /* The provisional denominator only paints the starting 0% row. */
+        render_update_progress(0, 1);
     }
     const T3Download checksum =
         t3_download_loader_asset(kLoaderDigestAsset, 4096);
     if (!checksum.ok) {
+        abandon_update_progress();
         std::string message = "加载器更新失败: " + checksum.error;
         err(message.c_str());
         return false;
     }
     unsigned char expected_digest[32];
     if (!parse_loader_digest(checksum.data, expected_digest)) {
+        abandon_update_progress();
         err("加载器更新失败: SHA-256 文件格式无效!");
         return false;
     }
-    const T3Download binary =
-        t3_download_loader_asset(kLoaderAsset, kMaxLoaderUpdateBytes);
+    const T3Download binary = t3_download_loader_asset(
+        kLoaderAsset, kMaxLoaderUpdateBytes, update_progress_callback, nullptr);
     if (!binary.ok) {
+        abandon_update_progress();
         std::string message = "加载器更新下载失败: " + binary.error;
         err(message.c_str());
         return false;
     }
     if (binary.data.size() < 4096 || binary.data[0] != 0x7f ||
-        binary.data[1] != 'E' || binary.data[2] != 'L' ||
-        binary.data[3] != 'F') {
+        binary.data[1] != 'E' || binary.data[2] != 'L' || binary.data[3] != 'F') {
         err("加载器更新包不是有效的 ELF 文件!");
         return false;
     }
@@ -780,11 +875,6 @@ static bool update_loader(const std::string& latest_version, char** argv) {
         err("加载器更新包版本与云端不一致或无法启动,已保留原文件!");
         return false;
     }
-    if (setenv(kUpdateAttemptEnv, kT3ClientVersion, 1) != 0) {
-        unlink(temporary.c_str());
-        err("加载器更新失败: 无法设置更新保护标记!");
-        return false;
-    }
     if (rename(temporary.c_str(), self_path.c_str()) != 0) {
         unlink(temporary.c_str());
         err("加载器更新失败: 无法替换原文件,已保留原版本!");
@@ -801,13 +891,10 @@ static bool update_loader(const std::string& latest_version, char** argv) {
             close(dir_fd);
         }
     }
-    if (!g_quiet) {
-        std::printf("%s[√] 加载器已更新至 %s,正在重新启动...%s\n", kGreen,
-                    latest_version.c_str(), kReset);
-    }
-    execv(self_path.c_str(), argv);
-    err("新加载器启动失败,请重新运行!");
-    return false;
+    finish_update_progress();
+    ok("云更新完成，请重新启动加载器");
+    std::fflush(stdout);
+    return true;
 }
 
 /* ---- module state / KMI detection ---- */
@@ -1646,8 +1733,8 @@ int main(int argc, char** argv) {
     const T3Content t3_content = t3_fetch_content();
     if (t3_content.version_ok && valid_version(t3_content.latest_version) &&
         compare_version(kT3ClientVersion, t3_content.latest_version) > 0) {
-        (void)update_loader(t3_content.latest_version, argv);
-        return kExitFailure;
+        return update_loader(t3_content.latest_version) ? kExitOk
+                                                        : kExitFailure;
     }
     if (!check_version(t3_content))
         return kExitFailure;

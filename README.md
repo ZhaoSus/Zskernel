@@ -17,23 +17,22 @@ CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<k
 ## Loader announcement and version check
 
 The native loader fetches its announcement and latest version from the T3
-console before loading a module. On success, the normal (non-quiet) output
-reports that the version check passed and that the local version is current.
-The latest version is retrieved from T3, but the successful message does not
-print either version number; those numbers are shown when a newer remote
-version is found. A network or malformed-response failure stops the load.
+console before loading a module. The normal banner, menu and successful
+"current version" output are unchanged. The latest version is retrieved from
+T3; on success the non-quiet output reports that the check passed without
+printing either version number. A network or malformed-response failure stops
+the load.
 
-When T3 reports a newer version, the loader downloads `ZSDriverLoader.sh` and
-its SHA-256 file from the latest published GitHub release. It verifies the
-hash, then verifies that the downloaded executable's `--version` output matches
-the version requested by T3. Only then does it atomically replace the running
-file in place and `execv()` it with the original arguments, continuing the load
-after the update. No versioned loader copy or extra persistent file is left
-behind. Failure at any step keeps the old loader and stops the load, so retry
-after the release/CDN or T3 state is corrected. A restart guard prevents an
-update loop if the remote version still does not match after replacement.
+When T3 reports a newer version, only the update path uses the three-line
+progress UI: an update notice, one live download bar with a percentage, and a
+completion notice asking the user to restart the loader. The loader then exits
+successfully and does not load a module or re-exec itself. Its current-file
+replacement is atomic: the verified download is written to a temporary sibling,
+`fsync`ed, checked with `--version`, renamed over `ZSDriverLoader.sh`, and the
+directory is `fsync`ed. No versioned copy remains. The complete behaviour and
+failure rules are described in [docs/loader-update.md](docs/loader-update.md).
 
-The remote version follows the loader product version, currently `3.6`.
+The remote version follows the loader product version, currently `3.7`.
 `kT3ClientVersion` in `sdk/tools/native_loader.cpp`, `DFM_MODULE_VERSION` in
 `dfm_module.h`, and the CMake SDK package version must match the T3 console.
 Increase them together on every release. The T3 program credentials live in

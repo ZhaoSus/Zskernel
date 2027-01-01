@@ -424,12 +424,101 @@ static std::string http_header_value(const std::string& headers,
     return {};
 }
 
+/* Incremental HTTP/1.1 chunked-body decoder. Sizes and boundaries may be
+ * split across TLS reads; payload bytes are released as soon as they arrive. */
+class ChunkedDecoder {
+  public:
+    bool feed(const char* data, size_t size, std::string* out) {
+        size_t pos = 0;
+        while (pos < size && state_ != State::kDone) {
+            if (state_ == State::kData) {
+                const size_t available = size - pos;
+                const size_t take = remaining_ < available ? remaining_ : available;
+                out->append(data + pos, take);
+                pos += take;
+                remaining_ -= take;
+                if (remaining_ == 0)
+                    state_ = State::kDataEnd;
+                continue;
+            }
+            if (state_ == State::kDataEnd) {
+                const char wanted = crlf_pos_ == 0 ? '\r' : '\n';
+                if (data[pos++] != wanted)
+                    return false;
+                if (++crlf_pos_ == 2) {
+                    crlf_pos_ = 0;
+                    line_.clear();
+                    state_ = State::kSize;
+                }
+                continue;
+            }
+            const char ch = data[pos++];
+            line_.push_back(ch);
+            if (line_.size() > 1024)
+                return false;
+            if (line_.size() == 1 && ch == '\n')
+                return false;
+            if (line_.size() < 2 || line_[line_.size() - 2] != '\r' ||
+                ch != '\n')
+                continue;
+            line_.resize(line_.size() - 2);
+            if (state_ == State::kTrailer) {
+                if (line_.empty())
+                    state_ = State::kDone;
+                line_.clear();
+                continue;
+            }
+            size_t digits = 0;
+            size_t length = 0;
+            while (digits < line_.size()) {
+                const unsigned char digit = static_cast<unsigned char>(line_[digits]);
+                size_t value = 0;
+                if (digit >= '0' && digit <= '9')
+                    value = size_t(digit - '0');
+                else if (digit >= 'a' && digit <= 'f')
+                    value = size_t(digit - 'a' + 10);
+                else if (digit >= 'A' && digit <= 'F')
+                    value = size_t(digit - 'A' + 10);
+                else
+                    break;
+                if (value > max_chunk_ ||
+                    length > (max_chunk_ - value) / 16)
+                    return false;
+                length = length * 16 + value;
+                ++digits;
+            }
+            if (digits == 0 ||
+                (digits < line_.size() && line_[digits] != ';'))
+                return false;
+            line_.clear();
+            if (length == 0) {
+                state_ = State::kTrailer;
+            } else {
+                remaining_ = length;
+                state_ = State::kData;
+            }
+        }
+        return true;
+    }
+    void set_max_chunk(size_t limit) { max_chunk_ = limit; }
+    bool done() const { return state_ == State::kDone; }
+
+  private:
+    enum class State { kSize, kData, kDataEnd, kTrailer, kDone };
+    State state_ = State::kSize;
+    std::string line_;
+    size_t remaining_ = 0;
+    size_t max_chunk_ = 0;
+    unsigned int crlf_pos_ = 0;
+};
+
 /* GET used by the loader's release updater. Unlike the small T3 API replies,
  * release assets have a larger cap and a longer deadline, and must finish
  * cleanly according to HTTP framing. TLS verification is always mandatory. */
 static bool https_get_once(const char* host, const std::string& path,
                            size_t max_bytes, int timeout_ms,
-                           HttpResult* result) {
+                           HttpResult* result, T3DownloadProgress progress,
+                           void* progress_context) {
     mbedtls_net_context server;
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
@@ -539,53 +628,162 @@ static bool https_get_once(const char* host, const std::string& path,
             goto out;
     }
     {
-        const size_t max_wire =
-            max_bytes + max_bytes / 16u + 65536u;
-        std::string response;
+        std::string header_buffer;
+        std::string payload;
+        bool header_parsed = false;
+        bool chunked = false;
+        bool has_content_length = false;
+        unsigned long long content_length = 0;
+        bool protocol_failed = false;
+        bool transfer_done = false;
+        bool clean_eof = false;
+        ChunkedDecoder decoder;
+        decoder.set_max_chunk(max_bytes);
+        size_t last_reported = 0;
+        bool reported_any = false;
+        auto report = [&](bool force) {
+            if (progress == nullptr)
+                return;
+            if (reported_any && payload.size() == last_reported)
+                return;
+            if (!force && !reported_any && payload.empty())
+                return;
+            last_reported = payload.size();
+            reported_any = true;
+            const size_t total = (has_content_length && !chunked)
+                                     ? static_cast<size_t>(content_length)
+                                     : 0u;
+            progress(payload.size(), total, progress_context);
+        };
+        auto append_payload = [&](const char* bytes, size_t length) {
+            if (length == 0)
+                return true;
+            if (payload.size() > max_bytes ||
+                length > max_bytes - payload.size())
+                return false;
+            payload.append(bytes, length);
+            report(false);
+            return true;
+        };
         unsigned char buffer[8192];
-        for (;;) {
+        while (!transfer_done) {
+            if (monotonic_ms() > overall_deadline) {
+                protocol_failed = true;
+                break;
+            }
             const int got = mbedtls_ssl_read(&ssl, buffer, sizeof(buffer));
             if (got == MBEDTLS_ERR_SSL_WANT_READ ||
-                got == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                if (monotonic_ms() > overall_deadline)
-                    break;
+                got == MBEDTLS_ERR_SSL_WANT_WRITE)
                 continue;
-            }
-            if (got <= 0)
+            if (got == 0 || got == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+                clean_eof = true;
                 break;
-            if (response.size() + size_t(got) > max_wire)
-                goto out;
-            response.append(reinterpret_cast<const char*>(buffer),
-                            size_t(got));
-        }
-        const size_t header_end = response.find("\r\n\r\n");
-        if (response.empty() || header_end == std::string::npos)
-            goto out;
-        result->headers = response.substr(0, header_end);
-        if (std::sscanf(result->headers.c_str(), "HTTP/%*d.%*d %d",
-                        &result->status) != 1)
-            goto out;
-        std::string payload = response.substr(header_end + 4);
-        if (has_header_value(result->headers, "Transfer-Encoding", "chunked")) {
-            if (!dechunk(payload, &result->body))
-                goto out;
-        } else {
-            const std::string declared =
-                http_header_value(result->headers, "Content-Length");
-            if (!declared.empty()) {
-                char* end = nullptr;
-                errno = 0;
-                const unsigned long long expected =
-                    std::strtoull(declared.c_str(), &end, 10);
-                if (errno != 0 || end == declared.c_str() || *end != '\0' ||
-                    expected > max_wire || payload.size() < expected)
-                    goto out;
-                payload.resize(size_t(expected));
             }
-            result->body.swap(payload);
+            if (got < 0) {
+                protocol_failed = true;
+                break;
+            }
+            const char* piece = reinterpret_cast<const char*>(buffer);
+            size_t piece_size = size_t(got);
+            if (!header_parsed) {
+                header_buffer.append(piece, piece_size);
+                const size_t header_end = header_buffer.find("\r\n\r\n");
+                if (header_end == std::string::npos) {
+                    if (header_buffer.size() > 65536u) {
+                        protocol_failed = true;
+                        break;
+                    }
+                    continue;
+                }
+                result->headers = header_buffer.substr(0, header_end);
+                if (std::sscanf(result->headers.c_str(),
+                                "HTTP/%*d.%*d %d", &result->status) != 1) {
+                    protocol_failed = true;
+                    break;
+                }
+                if (result->status != 200) {
+                    /* Redirect and error bodies are not needed; framing is
+                     * checked for the successful download only. */
+                    ok_result = true;
+                    goto out;
+                }
+                chunked = has_header_value(result->headers,
+                                           "Transfer-Encoding", "chunked");
+                if (!chunked) {
+                    const std::string declared =
+                        http_header_value(result->headers, "Content-Length");
+                    if (!declared.empty()) {
+                        if (declared.size() > 20) {
+                            protocol_failed = true;
+                            break;
+                        }
+                        unsigned long long expected = 0;
+                        for (const unsigned char digit : declared) {
+                            if (digit < '0' || digit > '9') {
+                                protocol_failed = true;
+                                break;
+                            }
+                            expected = expected * 10 + (digit - '0');
+                            if (expected > max_bytes) {
+                                protocol_failed = true;
+                                break;
+                            }
+                        }
+                        if (protocol_failed)
+                            break;
+                        has_content_length = true;
+                        content_length = expected;
+                    }
+                }
+                header_parsed = true;
+                piece = header_buffer.data() + header_end + 4;
+                piece_size = header_buffer.size() - header_end - 4;
+            }
+            if (piece_size == 0)
+                continue;
+            if (chunked) {
+                if (!decoder.feed(piece, piece_size, &payload) ||
+                    payload.size() > max_bytes) {
+                    protocol_failed = true;
+                    break;
+                }
+                report(false);
+                if (decoder.done())
+                    transfer_done = true;
+            } else {
+                size_t usable = piece_size;
+                if (has_content_length) {
+                    const size_t expected = size_t(content_length);
+                    if (payload.size() >= expected) {
+                        transfer_done = true;
+                        continue;
+                    }
+                    const size_t remaining = expected - payload.size();
+                    if (usable > remaining)
+                        usable = remaining;
+                }
+                if (!append_payload(piece, usable)) {
+                    protocol_failed = true;
+                    break;
+                }
+                if (has_content_length &&
+                    payload.size() == size_t(content_length))
+                    transfer_done = true;
+            }
         }
-        if (result->body.size() > max_bytes)
+        if (!header_parsed || protocol_failed)
             goto out;
+        if (chunked) {
+            if (!decoder.done())
+                goto out;
+        } else if (has_content_length) {
+            if (payload.size() != size_t(content_length))
+                goto out;
+        } else if (!clean_eof) {
+            goto out;
+        }
+        report(true);
+        result->body.swap(payload);
         ok_result = true;
     }
 
@@ -1116,7 +1314,9 @@ T3Content t3_fetch_content() {
 }
 
 T3Download t3_download_loader_asset(const std::string& asset_name,
-                                    size_t max_bytes) {
+                                    size_t max_bytes,
+                                    T3DownloadProgress progress,
+                                    void* progress_context) {
     T3Download download;
     if (asset_name.empty() || asset_name.size() > 64 || max_bytes == 0 ||
         max_bytes > 16u * 1024u * 1024u) {
@@ -1135,7 +1335,7 @@ T3Download t3_download_loader_asset(const std::string& asset_name,
     for (int hop = 0; hop < 6; ++hop) {
         HttpResult response;
         if (!https_get_once(host.c_str(), path, max_bytes, 90000,
-                            &response)) {
+                            &response, progress, progress_context)) {
             download.error = "无法连接更新服务器";
             return download;
         }

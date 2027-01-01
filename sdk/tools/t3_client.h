@@ -1,6 +1,7 @@
 #ifndef ZSKERNEL_T3_CLIENT_H
 #define ZSKERNEL_T3_CLIENT_H
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -23,10 +24,17 @@ struct T3Download {
     std::string error;
 };
 
+/* Receives the decoded response body as it arrives. total is zero when the
+ * server did not declare a length; it is never larger than max_bytes. */
+using T3DownloadProgress = void (*)(size_t received, size_t total, void* context);
+
 /* Downloads a release asset from the fixed official repository. Redirects are
  * restricted to GitHub HTTPS hosts; callers must still authenticate the
- * result cryptographically before executing or installing it. */
+ * result cryptographically before executing or installing it. The progress
+ * callback is optional and is used only for the final HTTP 200 response. */
 T3Download t3_download_loader_asset(const std::string& asset_name,
-                                    size_t max_bytes);
+                                    size_t max_bytes,
+                                    T3DownloadProgress progress = nullptr,
+                                    void* progress_context = nullptr);
 
 #endif
