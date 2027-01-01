@@ -118,9 +118,8 @@ jobs:
             -DZSKERNEL_BUILD_TOOLS=OFF -DZSKERNEL_BUILD_EXAMPLE=OFF
           cmake --build build/native --target ZSLoaderDriver --parallel "$(nproc)"
           mkdir -p out
-          version="$(sed -n "s/^#define DFM_MODULE_VERSION \"\([^\"]*\)\".*/\1/p" dfm_module.h)"
-          test -n "$version"
-          loader="ZSDriverLoader.Ver.${version}.sh"
+          # Stable asset name: the loader updates this same file in place.
+          loader="ZSDriverLoader.sh"
           install -m 0755 build/native/ZSLoaderDriver "out/$loader"
           "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug "out/$loader"
           file "out/$loader" || true
@@ -131,7 +130,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: zskernel-native-loader-only
-          path: out/ZSDriverLoader.Ver.*
+          path: |
+            out/ZSDriverLoader.sh
+            out/ZSDriverLoader.sh.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -155,8 +156,8 @@ jobs:
           fi
           # Published releases are immutable; copy every old asset except the
           # loader into a brand new release instead of mutating the old one.
-          find release_assets -maxdepth 1 -name 'ZSDriverLoader.Ver.*' -delete
-          cp out/ZSDriverLoader.Ver.* release_assets/
+          find release_assets -maxdepth 1 \( -name 'ZSDriverLoader.sh' -o -name 'ZSDriverLoader.sh.sha256' -o -name 'ZSDriverLoader.Ver.*' \) -delete
+          cp out/ZSDriverLoader.sh out/ZSDriverLoader.sh.sha256 release_assets/
           release_name="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           release_tag="$(date -u '+%Y-%m-%d-%H%M%S')-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           release_id="$(

@@ -380,6 +380,255 @@ out:
     return ok_result;
 }
 
+struct HttpResult {
+    int status = 0;
+    std::string headers;
+    std::string body;
+};
+
+static std::string http_header_value(const std::string& headers,
+                                     const char* name) {
+    std::string wanted;
+    for (const unsigned char ch : std::string(name))
+        wanted.push_back(static_cast<char>(std::tolower(ch)));
+    wanted.push_back(':');
+    size_t pos = 0;
+    while (pos < headers.size()) {
+        size_t end = headers.find("\r\n", pos);
+        if (end == std::string::npos)
+            end = headers.size();
+        if (end - pos > wanted.size()) {
+            bool match = true;
+            for (size_t i = 0; i < wanted.size(); ++i) {
+                if (std::tolower(static_cast<unsigned char>(headers[pos + i])) !=
+                    wanted[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                size_t start = pos + wanted.size();
+                while (start < end &&
+                       (headers[start] == ' ' || headers[start] == '\t'))
+                    ++start;
+                while (end > start &&
+                       (headers[end - 1] == ' ' || headers[end - 1] == '\t'))
+                    --end;
+                return headers.substr(start, end - start);
+            }
+        }
+        if (end == headers.size())
+            break;
+        pos = end + 2;
+    }
+    return {};
+}
+
+/* GET used by the loader's release updater. Unlike the small T3 API replies,
+ * release assets have a larger cap and a longer deadline, and must finish
+ * cleanly according to HTTP framing. TLS verification is always mandatory. */
+static bool https_get_once(const char* host, const std::string& path,
+                           size_t max_bytes, int timeout_ms,
+                           HttpResult* result) {
+    mbedtls_net_context server;
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    mbedtls_x509_crt ca;
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_net_init(&server);
+    mbedtls_ssl_init(&ssl);
+    mbedtls_ssl_config_init(&conf);
+    mbedtls_x509_crt_init(&ca);
+    mbedtls_entropy_init(&entropy);
+    mbedtls_ctr_drbg_init(&drbg);
+
+    bool ok_result = false;
+    bool handshake_done = false;
+    const unsigned char personal[] = "zskernel-t3";
+    const long long overall_deadline = monotonic_ms() + timeout_ms;
+
+    if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+                              personal, sizeof(personal) - 1) != 0)
+        goto out;
+    if (load_system_ca(&ca) == 0 || ca.version == 0)
+        goto out;
+    if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
+                                    MBEDTLS_SSL_TRANSPORT_STREAM,
+                                    MBEDTLS_SSL_PRESET_DEFAULT) != 0)
+        goto out;
+    mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+    mbedtls_ssl_conf_ca_chain(&conf, &ca, nullptr);
+    if (mbedtls_ssl_setup(&ssl, &conf) != 0)
+        goto out;
+    if (mbedtls_ssl_set_hostname(&ssl, host) != 0)
+        goto out;
+    {
+        const int fd = tcp_connect_timeout(host, "443", 4000);
+        if (fd < 0)
+            goto out;
+        server.fd = fd;
+    }
+    {
+        struct timeval timeout;
+        timeout.tv_sec = 5;
+        timeout.tv_usec = 0;
+        (void)setsockopt(server.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout));
+        (void)setsockopt(server.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                         sizeof(timeout));
+    }
+    mbedtls_ssl_set_bio(&ssl, &server, mbedtls_net_send, mbedtls_net_recv,
+                        nullptr);
+    {
+        const long long deadline = monotonic_ms() + 12000;
+        for (;;) {
+            const int status = mbedtls_ssl_handshake(&ssl);
+            if (status == 0) {
+                handshake_done = true;
+                break;
+            }
+            if (status != MBEDTLS_ERR_SSL_WANT_READ &&
+                status != MBEDTLS_ERR_SSL_WANT_WRITE)
+                break;
+            if (monotonic_ms() > deadline ||
+                monotonic_ms() > overall_deadline)
+                break;
+        }
+        if (!handshake_done)
+            goto out;
+    }
+    {
+        char header[768];
+        const int length =
+            std::snprintf(header, sizeof(header),
+                          "GET %s HTTP/1.1\r\nHost: %s\r\n"
+                          "User-Agent: Dalvik/2.1.0 (Linux; U; Android 15)\r\n"
+                          "Accept: application/octet-stream\r\n"
+                          "Accept-Encoding: identity\r\n"
+                          "Connection: close\r\n\r\n",
+                          path.c_str(), host);
+        if (length <= 0 || length >= int(sizeof(header)))
+            goto out;
+        const unsigned char* ptr =
+            reinterpret_cast<const unsigned char*>(header);
+        size_t sent = 0;
+        const size_t total = size_t(length);
+        const long long deadline = monotonic_ms() + 10000;
+        while (sent < total) {
+            const int written = mbedtls_ssl_write(&ssl, ptr + sent,
+                                                  total - sent);
+            if (written > 0) {
+                sent += size_t(written);
+                continue;
+            }
+            if (written == MBEDTLS_ERR_SSL_WANT_READ ||
+                written == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                if (monotonic_ms() > deadline ||
+                    monotonic_ms() > overall_deadline)
+                    break;
+                continue;
+            }
+            break;
+        }
+        if (sent != total)
+            goto out;
+    }
+    {
+        const size_t max_wire =
+            max_bytes + max_bytes / 16u + 65536u;
+        std::string response;
+        unsigned char buffer[8192];
+        for (;;) {
+            const int got = mbedtls_ssl_read(&ssl, buffer, sizeof(buffer));
+            if (got == MBEDTLS_ERR_SSL_WANT_READ ||
+                got == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                if (monotonic_ms() > overall_deadline)
+                    break;
+                continue;
+            }
+            if (got <= 0)
+                break;
+            if (response.size() + size_t(got) > max_wire)
+                goto out;
+            response.append(reinterpret_cast<const char*>(buffer),
+                            size_t(got));
+        }
+        const size_t header_end = response.find("\r\n\r\n");
+        if (response.empty() || header_end == std::string::npos)
+            goto out;
+        result->headers = response.substr(0, header_end);
+        if (std::sscanf(result->headers.c_str(), "HTTP/%*d.%*d %d",
+                        &result->status) != 1)
+            goto out;
+        std::string payload = response.substr(header_end + 4);
+        if (has_header_value(result->headers, "Transfer-Encoding", "chunked")) {
+            if (!dechunk(payload, &result->body))
+                goto out;
+        } else {
+            const std::string declared =
+                http_header_value(result->headers, "Content-Length");
+            if (!declared.empty()) {
+                char* end = nullptr;
+                errno = 0;
+                const unsigned long long expected =
+                    std::strtoull(declared.c_str(), &end, 10);
+                if (errno != 0 || end == declared.c_str() || *end != '\0' ||
+                    expected > max_wire || payload.size() < expected)
+                    goto out;
+                payload.resize(size_t(expected));
+            }
+            result->body.swap(payload);
+        }
+        if (result->body.size() > max_bytes)
+            goto out;
+        ok_result = true;
+    }
+
+out:
+    if (handshake_done)
+        mbedtls_ssl_close_notify(&ssl);
+    mbedtls_net_free(&server);
+    mbedtls_ssl_free(&ssl);
+    mbedtls_ssl_config_free(&conf);
+    mbedtls_x509_crt_free(&ca);
+    mbedtls_ctr_drbg_free(&drbg);
+    mbedtls_entropy_free(&entropy);
+    return ok_result;
+}
+
+static bool trusted_update_host(const std::string& host) {
+    return host == "github.com" ||
+           host == "objects.githubusercontent.com" ||
+           host == "release-assets.githubusercontent.com" ||
+           host == "github-releases.githubusercontent.com";
+}
+
+static bool parse_update_location(const std::string& location,
+                                  std::string* host, std::string* path) {
+    static const std::string prefix = "https://";
+    if (location.size() > 2048 || location.compare(0, prefix.size(), prefix) != 0)
+        return false;
+    const size_t start = prefix.size();
+    const size_t slash = location.find('/', start);
+    if (slash == std::string::npos || slash == start)
+        return false;
+    std::string parsed_host = location.substr(start, slash - start);
+    for (char& ch : parsed_host)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (!trusted_update_host(parsed_host))
+        return false;
+    std::string parsed_path = location.substr(slash);
+    for (const unsigned char ch : parsed_path) {
+        if (ch <= 0x20 || ch >= 0x7f)
+            return false;
+    }
+    *host = std::move(parsed_host);
+    *path = std::move(parsed_path);
+    return true;
+}
+
 static std::string base64_encode(const unsigned char* input, size_t length) {
     static const char alphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -861,4 +1110,52 @@ T3Content t3_fetch_content() {
     content.notice_ok = t3_request(kNoticeCode, &preferred_server,
                                    &content.notice, &content.notice_error);
     return content;
+}
+
+T3Download t3_download_loader_asset(const std::string& asset_name,
+                                    size_t max_bytes) {
+    T3Download download;
+    if (asset_name.empty() || asset_name.size() > 64 || max_bytes == 0 ||
+        max_bytes > 16u * 1024u * 1024u) {
+        download.error = "无效的更新请求";
+        return download;
+    }
+    for (const unsigned char ch : asset_name) {
+        if (!std::isalnum(ch) && ch != '.' && ch != '_' && ch != '-') {
+            download.error = "无效的更新文件名";
+            return download;
+        }
+    }
+    std::string host = "github.com";
+    std::string path = "/ZhaoSus/zskernel/releases/latest/download/" +
+                       asset_name;
+    for (int hop = 0; hop < 6; ++hop) {
+        HttpResult response;
+        if (!https_get_once(host.c_str(), path, max_bytes, 90000,
+                            &response)) {
+            download.error = "无法连接更新服务器";
+            return download;
+        }
+        if (response.status == 200) {
+            download.data.assign(response.body.begin(), response.body.end());
+            download.ok = true;
+            return download;
+        }
+        if (response.status == 301 || response.status == 302 ||
+            response.status == 303 || response.status == 307 ||
+            response.status == 308) {
+            const std::string location =
+                http_header_value(response.headers, "Location");
+            if (!parse_update_location(location, &host, &path)) {
+                download.error = "更新地址不受信任";
+                return download;
+            }
+            continue;
+        }
+        download.error = "更新服务器返回异常(" +
+                         std::to_string(response.status) + ")";
+        return download;
+    }
+    download.error = "更新重定向次数过多";
+    return download;
 }

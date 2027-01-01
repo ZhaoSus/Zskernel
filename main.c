@@ -34,7 +34,6 @@
 #include "touch_v2.h"
 #include "aim.h"
 #include "input.h"
-#include "dfm_hwb.h"
 #include "udp_capture.h"
 #include "file_io.h"
 #include "sf_groups.h"
@@ -170,16 +169,6 @@ static long drv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         return mem_get_thread_stack(argp);
     case MEM_IOC_EXECUTE_PACGA:
         return mem_execute_pacga(argp);
-    case DFM_IOCTL_HWB_INFO:
-        return dfm_hwb_info(argp);
-    case DFM_IOCTL_HWB_SLOTS:
-        return dfm_hwb_slots(argp);
-    case DFM_IOCTL_HWB_SET:
-        return dfm_hwb_set(filp, argp);
-    case DFM_IOCTL_HWB_READ:
-        return dfm_hwb_read(argp);
-    case DFM_IOCTL_HWB_CLEAR:
-        return dfm_hwb_clear();
     case DFM_IOCTL_KGSL_SYNCSOURCE_PEEK:
         return kgsl_syncsource_peek(argp);
     case DFM_IOCTL_KGSL_QUERY:
@@ -220,7 +209,6 @@ static int drv_release(struct inode *inode, struct file *filp)
 
     dfm_pte_release(filp);
     dfm_futex_release(filp);
-    dfm_hwb_release_owner(filp);
     /* UDP capture and touch sessions are global to the module.  Closing any
      * one driver handle must not tear them down for the other clients that
      * still own a published handle. */
@@ -440,9 +428,7 @@ static void prepare_unload_workfn(struct work_struct *work)
 
     /* Stop every backend except AIM first.  If any of these steps fails, the
      * failure path below can abort the unload while AIM is still running. */
-    ret = dfm_hwb_clear();
-    if (!ret)
-        ret = syscall_cpu_clock_exit();
+    ret = syscall_cpu_clock_exit();
     if (!ret)
         ret = syscall_hook_exit();
     if (!ret && g_reboot_kprobe_registered) {
@@ -738,7 +724,6 @@ static void __exit mod_exit(void)
     kgsl_hook_exit();
     kgsl_hide_exit();
     udp_capture_exit();
-    dfm_hwb_exit();
     aim_exit();
     touch_v2_release_all();
     touch_exit();

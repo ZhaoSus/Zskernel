@@ -82,11 +82,6 @@ namespace dfm {
      * READ accepts absolute paths or a pinned SOURCE_FD, using NONOTIFY open. */
     long read_file(dfm_file_io_req& request);
 
-    bool hwb_info(dfm_hwb_info_req& out);
-    bool hwb_slots(int targetTid, dfm_hwb_slots_req& out);
-    bool hwb_set(int targetTid, const dfm_hwb_point_req* points, size_t pointCount);
-    bool hwb_read(dfm_hwb_snapshot& out);
-    bool hwb_clear();
     /* Persistent UXN execution tracing; negative errno, no fallback. CLEAR is
      * idempotent. Only the file description that SET the session can read or
      * clear it. See docs/pte-breakpoints.md for page/stepping restrictions. */

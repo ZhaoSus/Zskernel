@@ -2,9 +2,11 @@
 
 The optional PTE ABI traces ARM64 execution using a page's UXN permission and
 native EL0 single stepping. It records GPR and user FPSIMD state at the requested PC, runs the
-original instruction, then rearms the page automatically. It needs no hardware
-breakpoint slot. It does not modify instruction bytes or redirect execution
-to an emulator/shadow page. Existing hardware breakpoint ioctls remain separate.
+original instruction, then rearms the page automatically. It does not need a
+hardware breakpoint slot. It does not modify instruction bytes or redirect
+execution to an emulator/shadow page. PTE stepping is the only breakpoint
+backend; the legacy hardware-debug-register implementation and its ioctls
+were removed.
 
 The design was informed by lsnbm/Linux-android-arm64 at
 dc99e8dc7a228520f0dbd5cd288355dbbc17f433. That tree selects
@@ -185,7 +187,7 @@ The step handler consumes only steps owned by this session. Signal delivery,
 syscall entry and task exit cancel a pending owned step and rearm the page,
 preserving normal signal/syscall handling. An existing ptrace/single-step
 conflict disarms the page with EBUSY. Do not combine PTE tracing with another
-debugger or the HWB backend on the same tasks. Exclusive/CAS/LSE instruction
+debugger on the same tasks. Exclusive/CAS/LSE instruction
 classes disarm their page with EOPNOTSUPP before native execution: inserting
 debug exceptions through an exclusive retry loop can otherwise prevent forward
 progress. These failures are visible in last_error/DFM_PTE_INVALIDATED.

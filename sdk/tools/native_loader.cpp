@@ -19,10 +19,14 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/ioctl.h>
 #include <sys/system_properties.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <termios.h>
 #include <unistd.h>
@@ -438,7 +442,7 @@ static bool decode_and_verify(const embedded_module& module,
 /* ---- T3 announcement and version check ---- */
 
 /* Keep in sync with the T3 console version and bump on every release. */
-static constexpr const char* kT3ClientVersion = "3.4";
+static constexpr const char* kT3ClientVersion = "3.5";
 
 /* Strict "major[.minor[.patch]]" parse: digits only, max 9 digits per part. */
 static bool parse_version(const std::string& text, int out[3]) {
@@ -524,6 +528,286 @@ static bool check_version(const T3Content& content) {
         }
     }
     return true;
+}
+
+/* ---- single-file loader update ---- */
+
+static constexpr const char* kLoaderAsset = "ZSDriverLoader.sh";
+static constexpr const char* kLoaderDigestAsset = "ZSDriverLoader.sh.sha256";
+static constexpr const char* kUpdateAttemptEnv =
+    "ZSKERNEL_LOADER_UPDATE_FROM";
+static constexpr size_t kMaxLoaderUpdateBytes = 16u * 1024u * 1024u;
+
+static long long update_monotonic_ms() {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<long long>(now.tv_sec) * 1000 +
+           static_cast<long long>(now.tv_nsec) / 1000000;
+}
+
+static bool parse_loader_digest(const std::vector<unsigned char>& bytes,
+                                unsigned char digest[32]) {
+    if (bytes.size() < 64 || bytes.size() > 4096)
+        return false;
+    auto hex = [](unsigned char ch, unsigned char* value) {
+        if (ch >= '0' && ch <= '9')
+            *value = ch - '0';
+        else if (ch >= 'a' && ch <= 'f')
+            *value = ch - 'a' + 10;
+        else if (ch >= 'A' && ch <= 'F')
+            *value = ch - 'A' + 10;
+        else
+            return false;
+        return true;
+    };
+    for (int i = 0; i < 32; ++i) {
+        unsigned char high = 0, low = 0;
+        if (!hex(bytes[size_t(i * 2)], &high) ||
+            !hex(bytes[size_t(i * 2 + 1)], &low))
+            return false;
+        digest[i] = static_cast<unsigned char>((high << 4) | low);
+    }
+    size_t pos = 64;
+    if (pos >= bytes.size() || (bytes[pos] != ' ' && bytes[pos] != '\t'))
+        return false;
+    while (pos < bytes.size() &&
+           (bytes[pos] == ' ' || bytes[pos] == '\t'))
+        ++pos;
+    if (pos < bytes.size() && bytes[pos] == '*')
+        ++pos;
+    size_t end = pos;
+    while (end < bytes.size() && bytes[end] != '\r' && bytes[end] != '\n')
+        ++end;
+    if (end - pos != std::strlen(kLoaderAsset) ||
+        std::memcmp(bytes.data() + pos, kLoaderAsset, end - pos) != 0)
+        return false;
+    while (end < bytes.size() &&
+           (bytes[end] == '\r' || bytes[end] == '\n'))
+        ++end;
+    return end == bytes.size();
+}
+
+static bool read_candidate_version(const std::string& path,
+                                   const std::string& expected_version) {
+    int pipe_fds[2];
+    if (pipe(pipe_fds) != 0)
+        return false;
+    const pid_t child = fork();
+    if (child < 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return false;
+    }
+    if (child == 0) {
+        close(pipe_fds[0]);
+        if (dup2(pipe_fds[1], STDOUT_FILENO) < 0)
+            _exit(127);
+        close(pipe_fds[1]);
+        execl(path.c_str(), path.c_str(), "--version",
+              static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    close(pipe_fds[1]);
+    const int flags = fcntl(pipe_fds[0], F_GETFL, 0);
+    if (flags < 0 || fcntl(pipe_fds[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(pipe_fds[0]);
+        kill(child, SIGKILL);
+        while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+        return false;
+    }
+    std::string output;
+    bool overflow = false;
+    bool exited = false;
+    int status = 0;
+    const long long deadline = update_monotonic_ms() + 5000;
+    for (;;) {
+        for (;;) {
+            char buffer[256];
+            const ssize_t got = read(pipe_fds[0], buffer, sizeof(buffer));
+            if (got > 0) {
+                if (output.size() + size_t(got) > 2048)
+                    overflow = true;
+                else
+                    output.append(buffer, size_t(got));
+                continue;
+            }
+            if (got < 0 && errno == EINTR)
+                continue;
+            break;
+        }
+        const pid_t waited = waitpid(child, &status, WNOHANG);
+        if (waited == child) {
+            exited = true;
+            break;
+        }
+        if (waited < 0 && errno != EINTR)
+            break;
+        if (update_monotonic_ms() > deadline) {
+            kill(child, SIGKILL);
+            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+            break;
+        }
+        usleep(10000);
+    }
+    for (;;) {
+        char buffer[256];
+        const ssize_t got = read(pipe_fds[0], buffer, sizeof(buffer));
+        if (got > 0) {
+            if (output.size() + size_t(got) > 2048)
+                overflow = true;
+            else
+                output.append(buffer, size_t(got));
+            continue;
+        }
+        if (got < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+    close(pipe_fds[0]);
+    if (!exited || overflow || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        return false;
+    const std::string expected =
+        std::string("ZSKernel ") + expected_version + " (T3 client " +
+        expected_version + ")";
+    return output.find(expected) != std::string::npos;
+}
+
+static bool update_loader(const std::string& latest_version, char** argv) {
+    if (std::getenv(kUpdateAttemptEnv) != nullptr) {
+        err("自动更新后版本校验仍未通过,已停止以避免重复重启!");
+        return false;
+    }
+    if (!g_quiet) {
+        std::printf("%s[-] 当前版本: %s  最新版本: %s%s\n", kYellow,
+                    kT3ClientVersion, latest_version.c_str(), kReset);
+        std::printf("%s[-] 发现新版本,正在自动更新加载器...%s\n",
+                    kMagenta, kReset);
+    }
+    const T3Download checksum =
+        t3_download_loader_asset(kLoaderDigestAsset, 4096);
+    if (!checksum.ok) {
+        std::string message = "加载器更新失败: " + checksum.error;
+        err(message.c_str());
+        return false;
+    }
+    unsigned char expected_digest[32];
+    if (!parse_loader_digest(checksum.data, expected_digest)) {
+        err("加载器更新失败: SHA-256 文件格式无效!");
+        return false;
+    }
+    const T3Download binary =
+        t3_download_loader_asset(kLoaderAsset, kMaxLoaderUpdateBytes);
+    if (!binary.ok) {
+        std::string message = "加载器更新下载失败: " + binary.error;
+        err(message.c_str());
+        return false;
+    }
+    if (binary.data.size() < 4096 || binary.data[0] != 0x7f ||
+        binary.data[1] != 'E' || binary.data[2] != 'L' ||
+        binary.data[3] != 'F') {
+        err("加载器更新包不是有效的 ELF 文件!");
+        return false;
+    }
+    unsigned char actual_digest[32];
+    sha256_digest(binary.data.data(), binary.data.size(), actual_digest);
+    if (std::memcmp(actual_digest, expected_digest, 32) != 0) {
+        err("加载器更新包 SHA-256 校验失败,已保留原文件!");
+        return false;
+    }
+
+    char self_buffer[PATH_MAX];
+    const ssize_t self_length =
+        readlink("/proc/self/exe", self_buffer, sizeof(self_buffer) - 1);
+    if (self_length <= 0 || size_t(self_length) >= sizeof(self_buffer)) {
+        err("加载器更新失败: 无法定位当前可执行文件!");
+        return false;
+    }
+    self_buffer[self_length] = '\0';
+    const std::string self_path(self_buffer);
+    struct stat original;
+    if (lstat(self_path.c_str(), &original) != 0 ||
+        !S_ISREG(original.st_mode)) {
+        err("加载器更新失败: 当前加载器不是普通文件!");
+        return false;
+    }
+    mode_t mode = original.st_mode & 0777u;
+    mode |= S_IRUSR | S_IWUSR | S_IXUSR;
+    if (self_path.size() + 48 >= sizeof(self_buffer)) {
+        err("加载器更新失败: 当前路径过长!");
+        return false;
+    }
+    std::string temporary;
+    int fd = -1;
+    for (int attempt = 0; attempt < 10 && fd < 0; ++attempt) {
+        temporary = self_path + ".update." + std::to_string(getpid()) + "." +
+                    std::to_string(attempt);
+        fd = open(temporary.c_str(),
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+    }
+    if (fd < 0) {
+        err("加载器更新失败: 无法在加载器所在目录创建更新文件!");
+        return false;
+    }
+    bool write_ok = true;
+    size_t written_total = 0;
+    while (written_total < binary.data.size()) {
+        const ssize_t written =
+            write(fd, binary.data.data() + written_total,
+                  binary.data.size() - written_total);
+        if (written > 0) {
+            written_total += size_t(written);
+            continue;
+        }
+        if (written < 0 && errno == EINTR)
+            continue;
+        write_ok = false;
+        break;
+    }
+    (void)fchown(fd, original.st_uid, original.st_gid);
+    if (write_ok && fchmod(fd, mode) != 0)
+        write_ok = false;
+    if (write_ok && fsync(fd) != 0)
+        write_ok = false;
+    if (close(fd) != 0)
+        write_ok = false;
+    if (!write_ok) {
+        unlink(temporary.c_str());
+        err("加载器更新失败: 写入更新文件失败,已保留原文件!");
+        return false;
+    }
+    if (!read_candidate_version(temporary, latest_version)) {
+        unlink(temporary.c_str());
+        err("加载器更新包版本与云端不一致或无法启动,已保留原文件!");
+        return false;
+    }
+    if (setenv(kUpdateAttemptEnv, kT3ClientVersion, 1) != 0) {
+        unlink(temporary.c_str());
+        err("加载器更新失败: 无法设置更新保护标记!");
+        return false;
+    }
+    if (rename(temporary.c_str(), self_path.c_str()) != 0) {
+        unlink(temporary.c_str());
+        err("加载器更新失败: 无法替换原文件,已保留原版本!");
+        return false;
+    }
+    const size_t slash = self_path.find_last_of('/');
+    if (slash != std::string::npos) {
+        const std::string directory =
+            slash == 0 ? std::string("/") : self_path.substr(0, slash);
+        const int dir_fd =
+            open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir_fd >= 0) {
+            (void)fsync(dir_fd);
+            close(dir_fd);
+        }
+    }
+    if (!g_quiet) {
+        std::printf("%s[√] 加载器已更新至 %s,正在重新启动...%s\n", kGreen,
+                    latest_version.c_str(), kReset);
+    }
+    execv(self_path.c_str(), argv);
+    err("新加载器启动失败,请重新运行!");
+    return false;
 }
 
 /* ---- module state / KMI detection ---- */
@@ -1246,13 +1530,14 @@ static void usage(std::FILE* stream, const char* program) {
         "  %s --unload            卸载已加载的模块\n"
         "  %s --help              显示本帮助\n"
         "\n"
-        "启动时从T3验证服务获取公告并检查版本。有新版本时阻止加载；\n"
-        "同一版本或本地版本较新时继续。\n"
+        "启动时从T3验证服务获取公告并检查版本。有新版本时下载官方\n"
+        "加载器，验证SHA-256与版本后原位更新并重启继续；更新失败则\n"
+        "保留原文件并停止。同一版本或本地版本较新时直接继续。\n"
         "\n"
         "说明: 6 个内核版本的驱动已内嵌在本可执行文件里，加载时直接以\n"
         "memfd + finit_module 注入内核，不会在磁盘上释放任何 .ko 文件。\n"
         "需要 root 权限；本程序是 ELF 可执行文件，直接运行（不要用 sh）。\n"
-        "例如: su -c /data/local/tmp/ZSLoaderDriver.sh --auto\n"
+        "例如: su -c /data/local/tmp/ZSDriverLoader.sh --auto\n"
         "退出码: 0 成功, 1 加载失败, 2 用法错误, 3 非 root\n",
         kVersion, program, program, program, program, program, program);
 }
@@ -1359,6 +1644,11 @@ int main(int argc, char** argv) {
         std::printf("%s[-] 正在向服务器验证驱动版本请稍后...%s\n",
                     kMagenta, kReset);
     const T3Content t3_content = t3_fetch_content();
+    if (t3_content.version_ok && valid_version(t3_content.latest_version) &&
+        compare_version(kT3ClientVersion, t3_content.latest_version) > 0) {
+        (void)update_loader(t3_content.latest_version, argv);
+        return kExitFailure;
+    }
     if (!check_version(t3_content))
         return kExitFailure;
 

@@ -19,7 +19,7 @@ const char* module_filename(std::string_view release);
  * Typical use:
  *   if (!dfm::init() && !loader::load_module_file("/data/local/tmp/dfm.ko"))
  *       return 1;
- *   // dfm::get_process_id, get_module_base, read_memory, hwb_*, touch_*, ...
+ *   // dfm::get_process_id, get_module_base, read_memory, pte_*, touch_*, ...
  *   dfm::close();
  *
  * Initialize/load before starting SDK worker threads. Errors are written to

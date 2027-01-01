@@ -12,7 +12,7 @@ make -j"$(nproc)" KDIR="$KERNEL_SRC"
 
 ## Release assets
 
-CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. Pull request archives are available in the `dfm-kernel-modules` workflow artifact.
+CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. The loader is published under the stable name `ZSDriverLoader.sh` with `ZSDriverLoader.sh.sha256`. Pull request archives are available in the `dfm-kernel-modules` workflow artifact.
 
 ## Loader announcement and version check
 
@@ -20,12 +20,20 @@ The native loader fetches its announcement and latest version from the T3
 console before loading a module. On success, the normal (non-quiet) output
 reports that the version check passed and that the local version is current.
 The latest version is retrieved from T3, but the successful message does not
-print either version number; those numbers are shown only when a newer remote
-version is found. A newer remote version stops the load; the same or an older
-remote version continues. A network or malformed-response failure also stops
-the load.
+print either version number; those numbers are shown when a newer remote
+version is found. A network or malformed-response failure stops the load.
 
-The remote version follows the loader product version, currently `3.4`.
+When T3 reports a newer version, the loader downloads `ZSDriverLoader.sh` and
+its SHA-256 file from the latest published GitHub release. It verifies the
+hash, then verifies that the downloaded executable's `--version` output matches
+the version requested by T3. Only then does it atomically replace the running
+file in place and `execv()` it with the original arguments, continuing the load
+after the update. No versioned loader copy or extra persistent file is left
+behind. Failure at any step keeps the old loader and stops the load, so retry
+after the release/CDN or T3 state is corrected. A restart guard prevents an
+update loop if the remote version still does not match after replacement.
+
+The remote version follows the loader product version, currently `3.5`.
 `kT3ClientVersion` in `sdk/tools/native_loader.cpp`, `DFM_MODULE_VERSION` in
 `dfm_module.h`, and the CMake SDK package version must match the T3 console.
 Increase them together on every release. The T3 program credentials live in

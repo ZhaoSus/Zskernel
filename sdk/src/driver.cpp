@@ -454,61 +454,6 @@ namespace dfm {
         return 0;
     }
 
-    bool hwb_info(dfm_hwb_info_req& out) {
-        dfm_hwb_info_req req{};
-
-        g_last_ioctl_result =
-            call_ioctl(g_fd, DFM_IOCTL_HWB_INFO, (long)&req);
-        if (g_last_ioctl_result < 0)
-            return false;
-
-        out = req;
-        return true;
-    }
-
-    bool hwb_slots(int targetTid, dfm_hwb_slots_req& out) {
-        dfm_hwb_slots_req req{};
-        req.target_tid = targetTid;
-
-        g_last_ioctl_result =
-            call_ioctl(g_fd, DFM_IOCTL_HWB_SLOTS, (long)&req);
-        if (g_last_ioctl_result < 0)
-            return false;
-
-        out = req;
-        return true;
-    }
-
-    bool hwb_set(int targetTid, const dfm_hwb_point_req* points, size_t pointCount) {
-        if (!points || pointCount == 0 || pointCount > DFM_HWB_MAX_POINTS)
-            return false;
-
-        dfm_hwb_set_req req{};
-        req.target_tid = targetTid;
-        req.point_count = static_cast<uint32_t>(pointCount);
-        memcpy(req.points, points, sizeof(req.points[0]) * pointCount);
-
-        g_last_ioctl_result =
-            call_ioctl(g_fd, DFM_IOCTL_HWB_SET, (long)&req);
-        return g_last_ioctl_result == 0;
-    }
-
-    bool hwb_read(dfm_hwb_snapshot& out) {
-        dfm_hwb_read_req req{};
-        req.buf = reinterpret_cast<uint64_t>(&out);
-        req.buf_size = sizeof(out);
-
-        g_last_ioctl_result =
-            call_ioctl(g_fd, DFM_IOCTL_HWB_READ, (long)&req);
-        return g_last_ioctl_result == 0;
-    }
-
-    bool hwb_clear() {
-        g_last_ioctl_result =
-            call_ioctl(g_fd, DFM_IOCTL_HWB_CLEAR, 0);
-        return g_last_ioctl_result == 0;
-    }
-
     long pte_info(dfm_pte_info_req& out) {
         out = {};
         if (g_fd < 0) return -EBADF;

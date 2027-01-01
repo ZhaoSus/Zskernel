@@ -26,11 +26,6 @@
 #define TOUCH_IOC_GET_STATUS     _IOR('D', 10, struct touch_status)
 #define MEM_IOC_EXECUTE_PACGA    _IOWR('D', 12, struct mem_execute_pacga_req)
 #define MEM_IOC_GET_MODULE_PATH  _IOWR('D', 13, struct mem_get_module_path_req)
-#define DFM_IOCTL_HWB_INFO       _IOWR('D', 14, struct dfm_hwb_info_req)
-#define DFM_IOCTL_HWB_SET        _IOW('D', 15, struct dfm_hwb_set_req)
-#define DFM_IOCTL_HWB_READ       _IOWR('D', 16, struct dfm_hwb_read_req)
-#define DFM_IOCTL_HWB_CLEAR      _IO('D', 17)
-#define DFM_IOCTL_HWB_SLOTS      _IOWR('D', 22, struct dfm_hwb_slots_req)
 #define MEM_IOC_GET_THREAD_STACK _IOWR('D', 18, struct mem_get_thread_stack_req)
 #define MEM_IOC_GET_PIDS         _IOWR('D', 19, struct mem_get_pids_req)
 #define TOUCH_IOC_INIT_V2        _IO('D', 20)
@@ -412,8 +407,6 @@ struct mem_query_signal_req {
     int32_t out_tgid;
 };
 
-#define DFM_HWB_MAX_POINTS  16U
-#define DFM_HWB_MAX_RECORDS 64U
 #define MEM_GET_PIDS_MAX     64U
 #define MEM_GET_THREAD_TIDS_MAX 64U
 #define MEM_THREAD_TID_F_ON_CPU  (1U << 0)
@@ -421,38 +414,6 @@ struct mem_query_signal_req {
 
 #define DFM_KGSL_SYNCSOURCE_PEEK_ABI_VERSION 1U
 #define DFM_KGSL_SYNCSOURCE_BACKEND_IDR_RCU  1U
-
-#define DFM_HWB_TYPE_R  1U
-#define DFM_HWB_TYPE_W  2U
-#define DFM_HWB_TYPE_RW (DFM_HWB_TYPE_R | DFM_HWB_TYPE_W)
-#define DFM_HWB_TYPE_X  4U
-
-#define DFM_HWB_SNAPSHOT_ACTIVE         (1U << 0)
-#define DFM_HWB_SNAPSHOT_TARGET_MISSING (1U << 1)
-
-#define DFM_HWB_MAX_HW_SLOTS 16U
-#define DFM_HWB_MAX_SLOT_EVENTS (DFM_HWB_MAX_HW_SLOTS * 2U)
-
-#define DFM_HWB_SLOTS_F_PERF_CONTEXT   (1U << 0)
-#define DFM_HWB_SLOTS_F_REGS_VALID     (1U << 1)
-#define DFM_HWB_SLOTS_F_TARGET_RUNNING (1U << 2)
-#define DFM_HWB_SLOTS_F_TRUNCATED      (1U << 3)
-
-#define DFM_HWB_SLOT_F_VALID    (1U << 0)
-#define DFM_HWB_SLOT_F_OCCUPIED (1U << 1)
-#define DFM_HWB_SLOT_F_ENABLED  (1U << 2)
-#define DFM_HWB_SLOT_F_PERF     (1U << 3)
-#define DFM_HWB_SLOT_F_PTRACE   (1U << 4)
-#define DFM_HWB_SLOT_F_DFM      (1U << 5)
-
-#define DFM_HWB_EVENT_F_ENABLED   (1U << 0)
-#define DFM_HWB_EVENT_F_ACTIVE    (1U << 1)
-#define DFM_HWB_EVENT_F_PINNED    (1U << 2)
-#define DFM_HWB_EVENT_F_EXCLUSIVE (1U << 3)
-#define DFM_HWB_EVENT_F_PTRACE    (1U << 4)
-#define DFM_HWB_EVENT_F_INHERITED (1U << 5)
-
-#define DFM_HWB_SLOT_NONE 0xFFFFFFFFU
 
 struct mem_get_pid_req {
     char name[256];
@@ -707,121 +668,6 @@ struct dfm_kgsl_query_req {
     uint32_t out_fail_stage;
     struct dfm_kgsl_gpuobj_info out_info;
     uint64_t reserved[2];
-};
-
-struct dfm_hwb_info_req {
-    uint32_t num_brps;
-    uint32_t num_wrps;
-    uint32_t max_points;
-    uint32_t max_records;
-};
-
-/*
- * Read-only diagnostic view of a target's hardware-breakpoint resources.
- * The register arrays are valid only when DFM_HWB_SLOTS_F_REGS_VALID is set;
- * a sleeping or migrated target has no target-specific debug registers on a
- * CPU that can be sampled synchronously.  perf_events describes the target's
- * configured PERF_TYPE_BREAKPOINT events even in that case.
- */
-struct dfm_hwb_slot_state {
-    uint32_t flags;
-    uint32_t type;
-    uint64_t addr;
-    uint64_t ctrl;
-    uint64_t event_id;
-};
-
-struct dfm_hwb_perf_event_state {
-    uint32_t flags;
-    uint32_t type;
-    uint32_t len;
-    uint32_t slot;
-    int      state;
-    int      cpu;
-    int      oncpu;
-    uint32_t reserved;
-    uint64_t addr;
-    uint64_t hw_addr;
-    uint64_t ctrl;
-    uint64_t event_id;
-};
-
-struct dfm_hwb_slots_req {
-    int      target_tid;
-    int      task_cpu;
-    int      observed_cpu;
-    uint32_t flags;
-    uint32_t num_brps;
-    uint32_t num_wrps;
-    uint32_t enabled_brp_mask;
-    uint32_t enabled_wrp_mask;
-    uint32_t occupied_brp_mask;
-    uint32_t occupied_wrp_mask;
-    uint32_t perf_event_count;
-    uint32_t perf_event_total;
-    uint32_t perf_brp_count;
-    uint32_t perf_wrp_count;
-    uint32_t active_perf_brp_count;
-    uint32_t active_perf_wrp_count;
-    uint32_t reserved[2];
-    struct dfm_hwb_slot_state brps[DFM_HWB_MAX_HW_SLOTS];
-    struct dfm_hwb_slot_state wrps[DFM_HWB_MAX_HW_SLOTS];
-    struct dfm_hwb_perf_event_state perf_events[DFM_HWB_MAX_SLOT_EVENTS];
-};
-
-struct dfm_hwb_point_req {
-    uint32_t type;
-    uint32_t len;
-    uint64_t addr;
-};
-
-struct dfm_hwb_set_req {
-    int      target_tid;
-    uint32_t point_count;
-    uint32_t reserved;
-    struct dfm_hwb_point_req points[DFM_HWB_MAX_POINTS];
-};
-
-struct dfm_hwb_record {
-    uint32_t point_index;
-    uint32_t type;
-    uint64_t hit_count;
-    uint64_t hit_addr;
-    uint64_t fault_addr;
-    uint64_t esr;
-    uint64_t pc;
-    uint64_t lr;
-    uint64_t sp;
-    uint64_t pstate;
-    uint64_t x[31];
-    uint32_t fpsr;
-    uint32_t fpcr;
-    uint64_t q[32][2];
-};
-
-struct dfm_hwb_point_snapshot {
-    uint32_t type;
-    uint32_t len;
-    uint32_t record_count;
-    uint32_t reserved;
-    uint64_t addr;
-    uint64_t overflow_count;
-    struct dfm_hwb_record records[DFM_HWB_MAX_RECORDS];
-};
-
-struct dfm_hwb_snapshot {
-    int      target_tid;
-    uint32_t flags;
-    uint32_t point_count;
-    uint32_t reserved;
-    uint64_t total_hits;
-    struct dfm_hwb_point_snapshot points[DFM_HWB_MAX_POINTS];
-};
-
-struct dfm_hwb_read_req {
-    uint64_t buf;
-    uint64_t buf_size;
-    uint64_t out_size;
 };
 
 /* File I/O ABI 2. READ accepts any absolute path, or SOURCE_FD with a PID/fd.
