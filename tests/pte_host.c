@@ -93,7 +93,7 @@ static int patch_srcu, srcu_readers, syncs, bh_depth, flush_calls, update_calls;
 static void (*on_sync)(void);
 static int srcu_read_lock(int *s) { (void)s; ++srcu_readers; return 0; }
 static void srcu_read_unlock(int *s, int index) { (void)s; (void)index; assert(srcu_readers); --srcu_readers; }
-static void synchronize_srcu(int *s) { (void)s; assert(!srcu_readers); ++syncs; if(on_sync)on_sync(); }
+static void dfm_synchronize_srcu(int *s) { (void)s; assert(!srcu_readers); ++syncs; if(on_sync)on_sync(); }
 static void local_bh_disable(void) { ++bh_depth; }
 static void local_bh_enable(void) { assert(bh_depth==1); --bh_depth; }
 static int control_lock, init_user_ns;
