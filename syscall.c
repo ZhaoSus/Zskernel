@@ -232,7 +232,7 @@ static void syscall_drain_hook(struct srcu_struct *srcu)
     /* Cover a stale dispatch before it enters SRCU, sleeping handlers, and
      * the instructions that return to the caller after srcu_read_unlock(). */
     synchronize_rcu_tasks();
-    synchronize_srcu(srcu);
+    dfm_synchronize_srcu(srcu);
     synchronize_rcu_tasks();
 }
 

@@ -603,7 +603,7 @@ static void stop_session(void)
     for (i = 0; i < s->pages; ++i)
         if (s->page[i].valid) disarm_page(s, i, 0);
     spin_unlock_irqrestore(&state_lock, flags);
-    synchronize_srcu(&patch_srcu);
+    dfm_synchronize_srcu(&patch_srcu);
     if (s->registered) mmu_notifier_unregister(&s->notifier, s->mm);
     for (;;) {
         int rc;
@@ -760,7 +760,7 @@ static void remove_hooks(void)
         fault_patched[i] = false;
     }
     synchronize_rcu_tasks();
-    synchronize_srcu(&fault_srcu);
+    dfm_synchronize_srcu(&fault_srcu);
     synchronize_rcu_tasks();
     if (fork_registered) tracepoint_probe_unregister(fork_trace, task_fork, NULL);
     if (exit_registered) tracepoint_probe_unregister(exit_trace, task_exit, NULL);
@@ -973,7 +973,7 @@ long dfm_pte_rules(struct file *owner, void __user *arg)
     if (!rc) {
         /* Drain old in-flight replacements without holding the state spinlock.
          * control_lock keeps this exact session alive across the rendezvous. */
-        synchronize_srcu(&patch_srcu);
+        dfm_synchronize_srcu(&patch_srcu);
         spin_lock_irqsave(&state_lock, flags);
         if (!session->active) rc = -ESRCH;
         else {
