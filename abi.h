@@ -62,6 +62,8 @@
 #define MEM_IOC_CAPABILITIES      _IOWR('D', 42, struct dfm_capabilities_req)
 #define MEM_IOC_READ_BATCH _IOWR('D', 43, struct mem_batch_req)
 #define UDP_IOC_READ_V2           _IOWR('D', 44, struct udp_cap_read_v2_req)
+/* zskernel local ABI slots 45-52 are kept stable: file observer, unload,
+ * gyro control, AIM, and KINPUT. */
 #define DFM_FILE_OBSERVER_IOC_OPEN _IOWR('D', 45, struct dfm_file_observer_open_req)
 /* Accepted only by the read-only observer fd returned by OPEN. */
 #define DFM_FILE_OBSERVER_IOC_QUERY _IOWR('D', 46, struct dfm_file_observer_query_req)
@@ -73,6 +75,15 @@
 #define AIM_IOC_TARGETS _IOW('D', 50, struct aim_targets_req)
 #define AIM_IOC_STATUS  _IOR('D', 51, struct aim_status)
 
+/* Upstream PR PTE ABI is assigned 53-57: this tree already owns 45-52 for
+ * observer/unload/gyro/AIM/KINPUT, so all userspace must use these exported
+ * macros rather than hard-coded numbers. */
+#define DFM_IOCTL_PTE_INFO       _IOWR('D', 53, struct dfm_pte_info_req)
+#define DFM_IOCTL_PTE_SET        _IOW('D', 54, struct dfm_pte_set_req)
+#define DFM_IOCTL_PTE_READ       _IOWR('D', 55, struct dfm_pte_read_req)
+#define DFM_IOCTL_PTE_CLEAR      _IO('D', 56)
+#define DFM_IOCTL_PTE_RULES      _IOW('D', 57, struct dfm_pte_rules_req)
+
 #define DFM_CAPABILITIES_ABI_VERSION 1U
 #define DFM_CAP_FUTEX_THREADS    (1ULL << 0)
 #define DFM_CAP_UDP_SOCKET_BIND  (1ULL << 1)
@@ -83,7 +94,12 @@
 /* Futex sessions retain only mm identity. File sessions hold target files only
  * during individual queries, with call-local address tokens (see query below). */
 #define DFM_CAP_OBSERVER_LIFETIME (1ULL << 6)
-#define DFM_CAP_REQUIRED (DFM_CAP_FUTEX_THREADS | DFM_CAP_UDP_SOCKET_BIND | DFM_CAP_UDP_CAPTURE_V2 | DFM_CAP_OBSERVER_LIFETIME)
+/* Upstream PR capabilities are assigned bits 7-9 to preserve zskernel bits
+ * 3-6; clients must consume the exported macros/numeric bit values. */
+#define DFM_CAP_FILE_READ_V2     (1ULL << 7)
+#define DFM_CAP_SENSOR_SYSTEMUI  (1ULL << 8)
+#define DFM_CAP_PTE_EXEC         (1ULL << 9)
+#define DFM_CAP_REQUIRED (DFM_CAP_FUTEX_THREADS | DFM_CAP_UDP_SOCKET_BIND | DFM_CAP_UDP_CAPTURE_V2 | DFM_CAP_FILE_READ_V2 | DFM_CAP_SENSOR_SYSTEMUI | DFM_CAP_PTE_EXEC | DFM_CAP_OBSERVER_LIFETIME)
 /* Read-only handshake. A version-0 request is rejected before any operation.
  * Features describe implemented transports, not a guarantee that every target
  * task or kernel sleep site can be sampled. Runtime errors stay explicit. */
@@ -119,6 +135,107 @@ struct dfm_file_observer_query_req {
     uint32_t out_kind;
     int32_t out_errno;
     uint64_t reserved[2];
+};
+
+/* Persistent ARM64 execution tracing using UXN and native single stepping.
+ * A single file-owned session observes one exact mm, not a reusable PID.
+ * Private, resident, base-page RX mappings with VM_MAYWRITE are required.
+ * PTE permissions affect every thread sharing the mm. Other threads may pass
+ * through a page during its native-step window; this is not a lossless tracer.
+ * Mapping invalidation disarms affected pages. Unsupported exclusive/atomic
+ * instructions disarm a page rather than disturb its reservation semantics.
+ * ABI 2 adds synchronized Q0-Q31/FPCR/FPSR. fp_status must be zero before
+ * using vector values. Optional file-owned rules can replace selected X/Q
+ * values before the original instruction without a per-hit userspace exchange.
+ * SET requires CAP_SYS_PTRACE in init_user_ns and target ptrace permission.
+ * INFO reports runtime backend availability; the capability bit names the ABI.
+ */
+#define DFM_PTE_ABI_VERSION 2U
+#define DFM_PTE_MAX_POINTS 16U
+#define DFM_PTE_MAX_RECORDS 64U
+#define DFM_PTE_MAX_STEPPERS 64U
+#define DFM_PTE_INFO_AVAILABLE (1U << 0)
+#define DFM_PTE_INFO_STEP_WINDOW (1U << 1)
+#define DFM_PTE_INFO_FPSIMD (1U << 2)
+#define DFM_PTE_INFO_WRITE_GPR (1U << 3)
+#define DFM_PTE_INFO_WRITE_FPSIMD (1U << 4)
+#define DFM_PTE_INFO_MATCH_X0 (1U << 5)
+#define DFM_PTE_INFO_PROBABILITY (1U << 6)
+#define DFM_PTE_RULES_ABI_VERSION 1U
+#define DFM_PTE_RULE_FPCR (1U << 0)
+#define DFM_PTE_RULE_FPSR (1U << 1)
+#define DFM_PTE_RULE_MATCH_X0 (1U << 2)
+#define DFM_PTE_RULE_PROBABILITY (1U << 3)
+#define DFM_PTE_PATCH_APPLIED 1
+#define DFM_PTE_ACTIVE (1U << 0)
+#define DFM_PTE_INVALIDATED (1U << 1)
+struct dfm_pte_info_req {
+    uint32_t abi_version, flags;
+    uint32_t page_size, max_points, max_records, max_steppers;
+    int32_t backend_errno;
+    uint32_t reserved;
+};
+struct dfm_pte_set_req {
+    uint32_t abi_version;
+    int32_t pid;
+    uint32_t point_count, flags;
+    uint64_t addresses[DFM_PTE_MAX_POINTS];
+    uint64_t reserved[2];
+};
+struct dfm_pte_record {
+    uint64_t sequence, timestamp_ns, address, pc, sp, pstate;
+    uint64_t x[31];
+    int32_t pid, tid;
+    uint64_t q[32][2]; /* q[n][0]: low 64 bits, q[n][1]: high 64 bits */
+    uint32_t fpcr, fpsr;
+    int32_t fp_status; /* 0: synchronized user FPSIMD; negative errno: unavailable */
+    int32_t patch_status; /* 0: no rule; 1: applied; negative errno: not applied.
+                          * Reuses ABI-2 reserved word, preserving record layout. */
+};
+/* Non-destructive, oldest-to-newest bounded snapshot. dropped counts records
+ * overwritten by the ring; it does not count unobservable concurrent passes.
+ * armed_pages/open_pages index the deduplicated pages in first-point order.
+ * last_error is negative errno; zero does not promise lossless observation. */
+struct dfm_pte_snapshot {
+    uint32_t abi_version, flags;
+    int32_t pid, last_error;
+    uint32_t point_count, page_count, record_count, reserved;
+    uint64_t generation, total_hits, faults, rearms, dropped;
+    uint32_t armed_pages, open_pages;
+    uint64_t addresses[DFM_PTE_MAX_POINTS];
+    struct dfm_pte_record records[DFM_PTE_MAX_RECORDS];
+};
+struct dfm_pte_read_req {
+    uint32_t abi_version, reserved;
+    uint64_t buf, buf_size, out_size;
+    uint64_t reserved2;
+};
+/* Persistent constant register replacements, at most one per configured PC.
+ * Masks select full X0-X30 / 128-bit Q0-Q31; flags select FPCR/FPSR. Unselected
+ * values and reserved fields must be zero. No PC/SP/PSTATE or memory writes.
+ * RULES atomically replaces all rules in the existing owned session. count=0
+ * with rules=0 removes them. generation must match the READ snapshot; stale
+ * sessions cannot be reconfigured by PID reuse. New rules affect subsequent
+ * hits, with no userspace wait. CLEAR/final FD close removes all rules.
+ * Rules are not persisted to disk and do not survive session loss/reboot.
+ * An in-flight write from the prior configuration is drained before RULES or
+ * CLEAR returns. Q/FP writes require the write-FPSIMD backend at configuration
+ * time and a successful synchronized capture on each hit; otherwise the whole
+ * rule is skipped, including its X writes. Records describe pre-write state.
+ * MATCH_X0 uses x[0] as an exact input predicate rather than a replacement.
+ * It requires x_mask bit 0 clear and a nonzero x[0]. A mismatch leaves every
+ * register unchanged and records patch_status=0. Old modules reject this flag;
+ * query INFO_MATCH_X0 before use. The ABI layout/version is unchanged. */
+struct dfm_pte_rule {
+    uint64_t address;
+    uint32_t x_mask, q_mask, flags, reserved; /* PROBABILITY: reserved is percent 0..100; otherwise zero */
+    uint64_t x[31], q[32][2];
+    uint32_t fpcr, fpsr;
+};
+struct dfm_pte_rules_req {
+    uint32_t abi_version, flags;
+    uint64_t generation, rules;
+    uint32_t count, reserved;
 };
 
 #define DFM_FUTEX_ABI_VERSION 1U
@@ -195,6 +312,10 @@ struct dfm_cpu_clock_target_req {
 #define MEM_PROCESS_MEM_IO_MAX 4096U
 
 /* Restricted lab session: system_server /system/lib64/libsensorservice.so only.
+ * Callers: root, verified SurfaceFlinger, or com.android.systemui using an
+ * existing driver fd opened by root and explicitly delegated to it. SystemUI
+ * keeps its own UID; opening a new unprivileged driver fd is not delegation.
+ * DFM_CAP_SENSOR_SYSTEMUI advertises the latter policy (not gyro injection).
  * version=0 is a non-mutating capability probe, rejected with -EINVAL.
  * pread/pwrite offsets are target VAs; QUERY_ACCESS also works on this fd.
  * The fd is owner-TGID-bound, CLOEXEC, and rejects an exited/replaced mm.
@@ -703,25 +824,39 @@ struct dfm_hwb_read_req {
     uint64_t out_size;
 };
 
-/* Bounded kernel-side file proxy for data that a confined process (notably
- * SurfaceFlinger) cannot access directly. The kernel accepts root/system UID
- * callers and regular files directly below /data/adb. READ additionally
- * accepts /data/adb/model/<single-leaf>; WRITE never does. Final symlinks are
- * rejected, and the fixed model path must be a directory. Its owner and
- * permission bits (including 0777) are not additional proxy restrictions.
- * Each ioctl is capped at DFM_FILE_IO_MAX bytes; write-created files use 0600.
- *
- * READ returns short success at EOF.  WRITE succeeds only after the entire
- * buffer has been written.  out_file_size is sampled while the file is open. */
+/* File I/O ABI 2. READ accepts any absolute path, or SOURCE_FD with a PID/fd.
+ * SOURCE_FD pins that descriptor's f_path and opens a separate NONOTIFY file;
+ * it does not read the original open description or change its cursor.
+ * No custom read UID, inode type, DAC precheck or byte-count ceiling. Normal
+ * dentry_open/kernel_read VFS/LSM/file-operation errors still apply. Reads
+ * stream PAGE_SIZE chunks, honor signals, and never allocate size bytes.
+ * INFO samples metadata only. SEEK is a userspace private-cursor operation.
+ * Positive out_errno describes file-operation errors; negative ioctl results
+ * describe invalid requests, task lookup, transport/allocation/copy failures.
+ * On a mid-stream error, bytes may already have been copied but out_size is 0;
+ * callers must discard output. EOF/short reads return successfully.
+ * WRITE retains its existing /data/adb leaf and size restrictions, flags=0.
+ * CREATE/TRUNCATE are unsupported. Neither interface promises no filesystem
+ * side effects: only fsnotify file events from this open/read/close are suppressed.
+ */
+#define DFM_FILE_IO_ABI_VERSION 2U
+#define DFM_FILE_READ_INFO      (1U << 8)
+#define DFM_FILE_READ_SOURCE_FD (1U << 9)
+#define DFM_FILE_ACCESS_READ    (1U << 0)
+#define DFM_FILE_ACCESS_PREAD   (1U << 1)
+#define DFM_FILE_ACCESS_SEEK    (1U << 2)
 struct dfm_file_io_req {
     char     path[DFM_FILE_PATH_MAX];
-    uint64_t buf;            /* userland buffer pointer */
-    uint64_t size;           /* requested byte count */
-    uint64_t offset;         /* absolute file offset */
-    uint64_t out_size;       /* bytes transferred */
-    uint64_t out_file_size;  /* regular-file size after the operation */
-    uint32_t flags;          /* DFM_FILE_WRITE_*; must be zero for READ */
-    uint32_t reserved;
+    uint64_t buf, size, offset;
+    uint64_t out_size, out_file_size;
+    uint32_t flags, reserved;
+    uint32_t abi_version;
+    int32_t  pid;             /* SOURCE_FD only; otherwise zero */
+    uint32_t target_fd;       /* SOURCE_FD only; path must then be all zero */
+    uint32_t out_mode;
+    uint64_t out_inode, out_device, out_position, out_max_offset;
+    uint32_t out_access;
+    int32_t  out_errno;
 };
 
 /* Add the two fixed Android supplementary groups needed by the injected
@@ -931,7 +1066,8 @@ struct kinput_state {
     uint32_t reserved[8];
 };
 
-/* 'D' 1..51 已占用（49/50/51 是 AIM），52 给 KINPUT。 */
+/* 'D' 1..52 已占用（45-47 observer/unload，48 gyro，49-51 AIM，52 KINPUT）；
+ * 53..57 是 PTE（见文件上方 DFM_IOCTL_PTE_* 定义）。 */
 #define KINPUT_IOC_STATE _IOR('D', 52, struct kinput_state)
 
 static_assert(sizeof(struct kinput_finger) == 20, "ABI");

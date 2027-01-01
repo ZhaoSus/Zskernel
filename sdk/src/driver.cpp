@@ -9,6 +9,8 @@
 #include <cstring>
 #include <limits>
 
+static_assert(sizeof(dfm_file_io_req) == 360U);
+static_assert(offsetof(dfm_file_io_req, abi_version) == 304U);
 static_assert(sizeof(dfm_kgsl_syncsource_peek_req) == 32U);
 static_assert(sizeof(dfm_kgsl_query_req) == 120U);
 static_assert(offsetof(dfm_kgsl_query_req, excluded_ids) == 32U);
@@ -26,10 +28,16 @@ static_assert(sizeof(mem_process_mem_arm_req) == 40U);
 static_assert(sizeof(mem_query_signal_req) == 72U);
 static_assert(offsetof(mem_query_signal_req, out_alt_sp) == 48U);
 static_assert(offsetof(mem_query_mapping_req, out_phys_addr) == 16U);
-static_assert(sizeof(dfm_file_io_req) == 304U);
 static_assert(sizeof(dfm_sf_groups_req) == 32U);
 static_assert(sizeof(mem_batch_seg) == 32U);
 static_assert(sizeof(mem_batch_req) == 32U);
+static_assert(DFM_PTE_ABI_VERSION == 2U);
+static_assert(offsetof(dfm_pte_record, q) == 304U);
+static_assert(sizeof(dfm_pte_record) == 832U);
+static_assert(sizeof(dfm_pte_snapshot) == 53456U);
+static_assert(sizeof(dfm_pte_rule) == 792U);
+static_assert(sizeof(dfm_pte_rules_req) == 32U);
+static_assert(offsetof(dfm_pte_record, patch_status) == 828U);
 
 namespace dfm {
     static int g_fd = -1;
@@ -390,6 +398,22 @@ namespace dfm {
         return true;
     }
 
+    long read_file(dfm_file_io_req& req) {
+        req.abi_version = DFM_FILE_IO_ABI_VERSION;
+        req.out_size=req.out_file_size=req.out_position=req.out_inode=req.out_device=req.out_max_offset=0;
+        req.out_mode=req.out_access=req.out_errno=0;
+        if(g_fd<0)return -EBADF;
+        const auto input=req;
+        const long status=call_ioctl(g_fd,DFM_FILE_IOC_READ,(long)&req);
+        if(status<0)return status;
+        if(status || req.abi_version!=DFM_FILE_IO_ABI_VERSION || req.flags!=input.flags ||
+           req.pid!=input.pid || req.target_fd!=input.target_fd || req.buf!=input.buf ||
+           req.size!=input.size || req.offset!=input.offset || req.reserved ||
+           memcmp(req.path,input.path,sizeof(req.path)) || req.out_size>input.size ||
+           req.out_errno<0 || req.out_errno>4095 || (req.out_access&~7U))return -EPROTO;
+        return 0;
+    }
+
     long query_kgsl(dfm_kgsl_query_req& req) {
         const uint32_t op = req.op;
         const uint32_t minId = req.min_id;
@@ -485,6 +509,61 @@ namespace dfm {
         return g_last_ioctl_result == 0;
     }
 
+    long pte_info(dfm_pte_info_req& out) {
+        out = {};
+        if (g_fd < 0) return -EBADF;
+        dfm_pte_info_req req{};
+        req.abi_version = DFM_PTE_ABI_VERSION;
+        const long ret = call_ioctl(g_fd, DFM_IOCTL_PTE_INFO, (long)&req);
+        if (!ret && req.abi_version != DFM_PTE_ABI_VERSION) return -EPROTO;
+        if (!ret) out = req;
+        return ret;
+    }
+
+    long pte_set(int pid, const uint64_t* addresses, size_t count) {
+        if (g_fd < 0) return -EBADF;
+        if (pid <= 0 || !addresses || !count || count > DFM_PTE_MAX_POINTS)
+            return -EINVAL;
+        dfm_pte_set_req req{};
+        req.abi_version = DFM_PTE_ABI_VERSION;
+        req.pid = pid;
+        req.point_count = static_cast<uint32_t>(count);
+        std::memcpy(req.addresses, addresses, count * sizeof(*addresses));
+        return call_ioctl(g_fd, DFM_IOCTL_PTE_SET, (long)&req);
+    }
+
+    long pte_read(dfm_pte_snapshot& out) {
+        out = {};
+        if (g_fd < 0) return -EBADF;
+        dfm_pte_read_req req{};
+        req.abi_version = DFM_PTE_ABI_VERSION;
+        req.buf = reinterpret_cast<uint64_t>(&out);
+        req.buf_size = sizeof(out);
+        const long ret = call_ioctl(g_fd, DFM_IOCTL_PTE_READ, (long)&req);
+        if (ret) out = {};
+        else if (out.abi_version != DFM_PTE_ABI_VERSION || req.out_size != sizeof(out)) {
+            out = {};
+            return -EPROTO;
+        }
+        return ret;
+    }
+
+    long pte_rules(uint64_t generation, const dfm_pte_rule* rules, size_t count) {
+        if (g_fd < 0) return -EBADF;
+        if (!generation || count > DFM_PTE_MAX_POINTS || (!!count != !!rules)) return -EINVAL;
+        dfm_pte_rules_req req{};
+        req.abi_version = DFM_PTE_RULES_ABI_VERSION;
+        req.generation = generation;
+        req.rules = reinterpret_cast<uint64_t>(rules);
+        req.count = static_cast<uint32_t>(count);
+        return call_ioctl(g_fd, DFM_IOCTL_PTE_RULES, (long)&req);
+    }
+
+    long pte_clear() {
+        if (g_fd < 0) return -EBADF;
+        return call_ioctl(g_fd, DFM_IOCTL_PTE_CLEAR, 0);
+    }
+
     bool udp_cap_init(int pid, uint16_t minPayload, uint16_t maxPayload) {
         udp_cap_init_req req{};
         req.pid = pid;
@@ -576,7 +655,6 @@ namespace dfm {
         if (out_file_size)
             *out_file_size = 0;
         if (g_fd < 0 || !path || !*path || !buf || size == 0 ||
-            size > DFM_FILE_IO_MAX ||
             strnlen(path, DFM_FILE_PATH_MAX) >= DFM_FILE_PATH_MAX)
             return false;
 
@@ -585,7 +663,8 @@ namespace dfm {
         req.buf = reinterpret_cast<uint64_t>(buf);
         req.size = size;
         req.offset = offset;
-        g_last_ioctl_result = call_ioctl(g_fd, DFM_FILE_IOC_READ, (long)&req);
+        g_last_ioctl_result = read_file(req);
+        if (!g_last_ioctl_result && req.out_errno) g_last_ioctl_result=-req.out_errno;
         if (g_last_ioctl_result < 0 || req.out_size > size)
             return false;
 
@@ -607,6 +686,7 @@ namespace dfm {
             return false;
 
         dfm_file_io_req req{};
+        req.abi_version=DFM_FILE_IO_ABI_VERSION;
         strncpy(req.path, path, sizeof(req.path) - 1);
         req.buf = reinterpret_cast<uint64_t>(buf);
         req.size = size;

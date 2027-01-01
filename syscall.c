@@ -219,12 +219,20 @@ static int syscall_restore_hook(syscall_fn_t *slot, syscall_fn_t original,
                                        sizeof(original));
 }
 
+int dfm_patch_pointer(void *slot, void *replacement, void *expected)
+{
+    if (!slot || !replacement || !expected)
+        return -EINVAL;
+    return syscall_patch_text_expected(slot, &replacement, &expected,
+                                       sizeof(replacement));
+}
+
 static void syscall_drain_hook(struct srcu_struct *srcu)
 {
     /* Cover a stale dispatch before it enters SRCU, sleeping handlers, and
      * the instructions that return to the caller after srcu_read_unlock(). */
     synchronize_rcu_tasks();
-    synchronize_srcu(srcu);
+    dfm_synchronize_srcu(srcu);
     synchronize_rcu_tasks();
 }
 
@@ -237,7 +245,7 @@ static asmlinkage long __nocfi syscall_install_handler(const struct pt_regs *reg
     int idx;
 
     idx = srcu_read_lock(&g_install_srcu);
-    if (!regs || current_uid().val > 1000)
+    if (!regs || !dfm_is_initial_root())
         goto out;
 
     magic1 = (int)regs->regs[0];
@@ -266,7 +274,7 @@ static asmlinkage long __nocfi syscall_install_handler_pinned(const struct pt_re
     int __user *outp;
     long ret;
 
-    if (!regs || current_uid().val > 1000)
+    if (!regs || !dfm_is_initial_root())
         return -ENOSYS;
 
     magic1 = (int)regs->regs[0];
@@ -786,6 +794,11 @@ out:
 }
 
 #else
+
+int dfm_patch_pointer(void *slot, void *replacement, void *expected)
+{
+    return -EOPNOTSUPP;
+}
 
 int syscall_hook_init(void)
 {

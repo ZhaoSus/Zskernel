@@ -1,10 +1,11 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/module.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
 #include <linux/kernel.h>
 #include <linux/capability.h>
 #include <linux/completion.h>
-#include <linux/cred.h>
 #include <linux/jiffies.h>
 #include <linux/kallsyms.h>
 #include <linux/kprobes.h>
@@ -45,6 +46,7 @@
 #include "module_sysfs.h"
 #include "kallsyms_hide.h"
 #include "dfm_gyro.h"
+#include "pte_bp.h"
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("dfm");
@@ -100,6 +102,16 @@ static long drv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
     switch (cmd) {
     case DFM_GYRO_IOC_CTRL:
         return dfm_gyro_ioctl(argp);
+    case DFM_IOCTL_PTE_INFO:
+        return dfm_pte_info(argp);
+    case DFM_IOCTL_PTE_SET:
+        return dfm_pte_set(filp, argp);
+    case DFM_IOCTL_PTE_READ:
+        return dfm_pte_read(filp, argp);
+    case DFM_IOCTL_PTE_RULES:
+        return dfm_pte_rules(filp, argp);
+    case DFM_IOCTL_PTE_CLEAR:
+        return dfm_pte_clear(filp);
     case MEM_IOC_CAPABILITIES:
         return dfm_capabilities(argp);
     case DFM_FILE_OBSERVER_IOC_OPEN:
@@ -115,7 +127,7 @@ static long drv_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
     case UDP_IOC_READ_V2:
         return udp_capture_read_v2(argp);
     case MEM_IOC_OPEN_PROCESS_MEM:
-        return mem_open_process_mem(argp);
+        return mem_open_process_mem(filp, argp);
     case MEM_IOC_READ:
         return mem_read(argp);
     case MEM_IOC_READ_CACHE:
@@ -206,6 +218,7 @@ static int drv_release(struct inode *inode, struct file *filp)
     if (filp->private_data != filp)
         return 0;
 
+    dfm_pte_release(filp);
     dfm_futex_release(filp);
     dfm_hwb_release_owner(filp);
     /* UDP capture and touch sessions are global to the module.  Closing any
@@ -240,6 +253,9 @@ int install_fd_to_user(int __user *outp)
 
     if (!outp)
         return -EFAULT;
+    /* Initial-namespace root only, matching the install syscall path. */
+    if (!dfm_is_initial_root())
+        return -EPERM;
     if (!install_try_get())
         return -ESHUTDOWN;
 
@@ -305,11 +321,12 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
     struct install_tw *tw;
 
     /* Apply the same caller restriction as syscall_install_handler(). */
-    if (current_uid().val > 1000)
+    if (!regs || !dfm_is_initial_root())
         return 0;
-
     /* ARM64 syscall wrapper: first arg is pointer to user pt_regs */
     real_regs = (struct pt_regs *)regs->regs[0];
+    if (!real_regs)
+        return 0;
 
     magic1 = (int)real_regs->regs[0];
     magic2 = (int)real_regs->regs[1];
@@ -442,6 +459,12 @@ static void prepare_unload_workfn(struct work_struct *work)
         dfm_sf_avc_exit();
     if (ret)
         goto done;
+
+    /* PTE fault hooks and the KGSL kretprobe cannot fail to detach (PTE exit
+     * waits for restoration). Run after the fallible steps so an aborted
+     * unload does not leave either feature silently disabled. */
+    dfm_pte_exit();
+    kgsl_hook_exit();
 
     /* AIM is stopped last: it consumes the touch backend, so a failure in
      * any earlier step must not leave it permanently shut down. */
@@ -649,7 +672,14 @@ static int __init mod_init(void)
      * the SET_TARGET ioctl: a second stop_machine text patch during
      * finit_module is the difference from the known-good build and can
      * watchdog/reboot the phone before userspace even starts. */
-    (void)kgsl_hide_init();
+    /* KGSL hiding and the passive gpuobj-info cache are optional when the
+     * device does not expose KGSL; a failure must not fail module load. */
+    ret = kgsl_hide_init();
+    if (ret < 0)
+        dfm_warn("kgsl hide unavailable: %d\n", ret);
+    ret = kgsl_hook_init();
+    if (ret < 0)
+        dfm_warn("kgsl gpuobj hook unavailable: %d\n", ret);
     remove_inte_proc_entries();
 
     ret = aim_init();
@@ -664,6 +694,7 @@ static int __init mod_init(void)
                 synchronize_rcu();
         }
         syscall_hook_exit();
+        kgsl_hook_exit();
         kgsl_hide_exit();
         dfm_sf_avc_exit();
         dfm_file_io_exit();
@@ -691,6 +722,9 @@ static int __init mod_init(void)
 
 static void __exit mod_exit(void)
 {
+    dfm_pte_exit();
+    /* Defensive: prepare_unload normally restores the CPU-clock hooks first. */
+    (void)syscall_cpu_clock_exit();
     /* 输入捕获 kprobe 只读事件流，不参与注入，先摘掉再拆其它钩子。 */
     kinput_exit();
     dfm_kallsyms_hide_exit();
@@ -701,6 +735,7 @@ static void __exit mod_exit(void)
     /* The preparation pin permits entry only after all detachable hooks
      * that can fail to restore have been drained. */
     dfm_sf_avc_exit();
+    kgsl_hook_exit();
     kgsl_hide_exit();
     udp_capture_exit();
     dfm_hwb_exit();

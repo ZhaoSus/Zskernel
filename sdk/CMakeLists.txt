@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(zskernel VERSION 3.2 LANGUAGES CXX)
+    project(zskernel VERSION 3.3 LANGUAGES CXX)
 endif()
 
 if(NOT ANDROID OR NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
@@ -12,11 +12,19 @@ endif()
 
 option(ZSKERNEL_BUILD_TOOLS "Build the dfm_loader command-line tool" ON)
 option(ZSKERNEL_BUILD_EXAMPLE "Build the SDK calling example" ON)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    option(ZSKERNEL_ENABLE_LOGCAT "Emit SDK diagnostics to stderr and Android logcat" ON)
+else()
+    option(ZSKERNEL_ENABLE_LOGCAT "Emit SDK diagnostics to stderr and Android logcat" OFF)
+endif()
 
 # The kernel ABI is the only source of truth, including in installed SDKs.
 configure_file(../abi.h include/dfm/abi.h COPYONLY)
 
-add_library(zskernel_sdk STATIC src/driver.cpp src/loader.cpp)
+add_library(zskernel_sdk STATIC src/driver.cpp src/loader.cpp src/shared_ipc.cpp)
+if(ZSKERNEL_ENABLE_LOGCAT OR NENEHZ_ENABLE_LOGCAT)
+    target_compile_definitions(zskernel_sdk PRIVATE ZSKERNEL_ENABLE_LOGCAT)
+endif()
 add_library(zskernel::sdk ALIAS zskernel_sdk)
 set_target_properties(zskernel_sdk PROPERTIES
     EXPORT_NAME sdk
@@ -82,7 +90,7 @@ configure_package_config_file(cmake/zskernelConfig.cmake.in
     INSTALL_DESTINATION lib/cmake/zskernel
 )
 write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/zskernelConfigVersion.cmake"
-    VERSION 3.2 COMPATIBILITY SameMajorVersion
+    VERSION 3.3 COMPATIBILITY SameMajorVersion
 )
 install(TARGETS zskernel_sdk EXPORT zskernelTargets ARCHIVE DESTINATION lib)
 install(EXPORT zskernelTargets NAMESPACE zskernel:: DESTINATION lib/cmake/zskernel)
@@ -94,3 +102,6 @@ install(FILES
 install(DIRECTORY include/dfm DESTINATION include)
 install(FILES ../abi.h DESTINATION include/dfm)
 install(FILES examples/basic.cpp examples/CMakeLists.txt DESTINATION examples)
+install(FILES ../docs/shared-ipc.md ../docs/shared-ipc-validation.md
+    ../docs/pte-breakpoints.md
+    DESTINATION share/doc/zskernel)
