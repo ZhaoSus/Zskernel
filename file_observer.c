@@ -539,7 +539,7 @@ long dfm_file_observer_open(struct file *owner, void __user *arg)
     /* Keep the DFM client alive until the last observer closes. */
     observer->owner = get_file(owner);
     file = anon_inode_getfile("[eventpoll]", &observer_fops, observer,
-                             O_RDONLY | O_CLOEXEC);
+                             O_RDWR | O_CLOEXEC);
     if (IS_ERR(file)) {
         put_unused_fd(fd);
         error = PTR_ERR(file);

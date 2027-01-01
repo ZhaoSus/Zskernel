@@ -183,7 +183,9 @@ static int mock_cpu;
 static const int cpu_online_mask[] = {0, 1};
 #define cpumask_first(mask) ((mask)[0])
 #define pr_err_ratelimited(...) ((void)0)
-static void mmu_notifier_unregister(struct mmu_notifier *notifier, struct mm_struct *mm);
+static void mock_mmu_notifier_unregister(struct mmu_notifier *notifier, struct mm_struct *mm);
+static void (*unregister_mmu_notifier)(struct mmu_notifier *, struct mm_struct *) =
+    mock_mmu_notifier_unregister;
 static int stop_machine(int (*fn)(void *), void *data, const int *mask);
 static void msleep(unsigned int ms);
 #include "pte_under_test.h"
@@ -208,7 +210,7 @@ static enum stop_failure next_failure;
 static int stop_calls, unregister_calls;
 static bool complete_on_retry;
 
-static void mmu_notifier_unregister(struct mmu_notifier *notifier, struct mm_struct *target)
+static void mock_mmu_notifier_unregister(struct mmu_notifier *notifier, struct mm_struct *target)
 {
     assert(syncs == 1 && !unregister_calls);
     ++unregister_calls;

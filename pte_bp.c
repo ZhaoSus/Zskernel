@@ -113,6 +113,8 @@ static unsigned long softstep_address;
 static struct kprobe softstep_probe;
 #endif
 static bool (*target_access)(struct task_struct *, unsigned int);
+static int (*register_mmu_notifier)(struct mmu_notifier *, struct mm_struct *);
+static void (*unregister_mmu_notifier)(struct mmu_notifier *, struct mm_struct *);
 static void (*preserve_user_fpsimd)(void);
 static void (*sync_user_fpsimd)(struct task_struct *);
 static void (*update_user_fpsimd)(const struct user_fpsimd_state *);
@@ -605,7 +607,7 @@ static void stop_session(void)
         if (s->page[i].valid) disarm_page(s, i, 0);
     spin_unlock_irqrestore(&state_lock, flags);
     dfm_synchronize_srcu(&patch_srcu);
-    if (s->registered) mmu_notifier_unregister(&s->notifier, s->mm);
+    if (s->registered) unregister_mmu_notifier(&s->notifier, s->mm);
     for (;;) {
         int rc;
         /* An inactive session cannot acquire new steps. Existing ones may
@@ -698,11 +700,17 @@ static int resolve_backend(void)
     if (!softstep_address) return -EOPNOTSUPP;
 #endif
     target_access = (void *)symbol("ptrace_may_access");
+    /* Not exported to vendor modules on every GKI release. Resolve the
+     * classic notifier entry points by address instead of creating strong
+     * module relocations that reject the whole driver at insmod time. */
+    register_mmu_notifier = (void *)symbol("mmu_notifier_register");
+    unregister_mmu_notifier = (void *)symbol("mmu_notifier_unregister");
     fork_trace = (void *)symbol("__tracepoint_sched_process_fork");
     exit_trace = (void *)symbol("__tracepoint_sched_process_exit");
     sys_trace = (void *)symbol("__tracepoint_sys_enter");
     signal_trace = (void *)symbol("__tracepoint_signal_deliver");
-    if (!fault_table || !target_access ||
+    if (!fault_table || !target_access || !register_mmu_notifier ||
+        !unregister_mmu_notifier ||
         !fork_trace || !exit_trace || !sys_trace || !signal_trace) return -EOPNOTSUPP;
     for (i = 0; i < 3; ++i) {
         struct pte_fault_info *f = &fault_table[13 + i];
@@ -853,7 +861,7 @@ long dfm_pte_set(struct file *owner, void __user *arg)
     if (!s) { rc = -ENOMEM; goto put_mm; }
     s->owner = owner; s->mm = mm; mmgrab(mm);
     s->notifier.ops = &notifier_ops;
-    rc = mmu_notifier_register(&s->notifier, mm);
+    rc = register_mmu_notifier(&s->notifier, mm);
     if (rc) { mmdrop(mm); kvfree(s); goto put_mm; }
     s->registered = true;
     s->snapshot.abi_version = DFM_PTE_ABI_VERSION;
