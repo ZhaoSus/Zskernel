@@ -34,6 +34,7 @@
 #include <asm/pgtable.h>
 #include <asm/sysreg.h>
 #include "abi.h"
+#include "compat.h"
 #include "process_mem.h"
 #include "pte_bp.h"
 #include "pte_bp_policy.h"
