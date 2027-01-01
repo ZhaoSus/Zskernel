@@ -560,6 +560,10 @@ static bool https_get_once(const char* host, const std::string& path,
         server.fd = fd;
     }
     {
+        /* Trim TLS read overhead and give the kernel more queued data. */
+        const int receive_buffer = 512 * 1024;
+        (void)setsockopt(server.fd, SOL_SOCKET, SO_RCVBUF,
+                         &receive_buffer, sizeof(receive_buffer));
         struct timeval timeout;
         timeout.tv_sec = 5;
         timeout.tv_usec = 0;
@@ -665,7 +669,7 @@ static bool https_get_once(const char* host, const std::string& path,
             report(false);
             return true;
         };
-        unsigned char buffer[8192];
+        unsigned char buffer[32768];
         while (!transfer_done) {
             if (monotonic_ms() > overall_deadline) {
                 protocol_failed = true;

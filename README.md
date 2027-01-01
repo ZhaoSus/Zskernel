@@ -22,11 +22,13 @@ newer version exists, it adds only an update notice, one live percentage progres
 bar and a completion prompt asking to restart the loader, then exits successfully;
 it does not load a module or re-exec itself.
 
-The update downloads the fixed `ZSDriverLoader.sh` asset from the latest release,
-verifies HTTPS, SHA-256, ELF and `--version`, then atomically replaces the running
-file. No versioned copy is kept; `-q` stays silent while updating. The product,
-T3 client, SDK/CMake and embedded-module versions must rise together with both
-T3 console version fields; the current version is `3.8`.
+The updater displays three English lines: a new-version notice, a live percentage
+progress bar, and a completion prompt to restart the loader. It fetches the
+checksum concurrently with the fixed `ZSDriverLoader.sh` asset, verifies HTTPS,
+SHA-256, ELF and `--version`, then atomically replaces the running file. No
+versioned copy is kept; `-q` stays silent while updating. The product, T3 client,
+SDK/CMake and embedded-module versions must rise together with both T3 console
+version fields; the current version is `3.9`.
 
 ## Observer lifetimes
 

@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include <dirent.h>
@@ -442,7 +444,7 @@ static bool decode_and_verify(const embedded_module& module,
 /* ---- T3 announcement and version check ---- */
 
 /* Keep in sync with the T3 console version and bump on every release. */
-static constexpr const char* kT3ClientVersion = "3.8";
+static constexpr const char* kT3ClientVersion = "3.9";
 
 /* Strict "major[.minor[.patch]]" parse: digits only, max 9 digits per part. */
 static bool parse_version(const std::string& text, int out[3]) {
@@ -693,7 +695,7 @@ static void render_update_progress(size_t received, size_t total) {
         if (percent < 100 || g_update_percent == 100)
             return;
         g_update_percent = 100;
-        std::printf("%s[-] 下载进度 [%s####################%s] 100%%%s\n",
+        std::printf("%s[-] Downloading [%s####################%s] 100%%%s\n",
                     kYellow, kGreen, kYellow, kReset);
         std::fflush(stdout);
         return;
@@ -703,7 +705,7 @@ static void render_update_progress(size_t received, size_t total) {
         if (tenths == g_update_unknown_tenths)
             return;
         g_update_unknown_tenths = tenths;
-        std::printf("\r%s[-] 下载进度 %s%zu.%zu KiB%s", kYellow, kCyan,
+        std::printf("\r%s[-] Downloading %s%zu.%zu KiB%s", kYellow, kCyan,
                     received / 1024u, size_t(tenths % 10), kReset);
         g_update_line_open = true;
         std::fflush(stdout);
@@ -720,7 +722,7 @@ static void render_update_progress(size_t received, size_t total) {
     const size_t filled = size_t(percent) * kDownloadBarWidth / 100u;
     std::string bar(size_t(kDownloadBarWidth) - filled, '-');
     bar.insert(0, filled, '#');
-    std::printf("\r%s[-] 下载进度 [%s%s%s] %d%%%s", kYellow, kGreen,
+    std::printf("\r%s[-] Downloading [%s%s%s] %d%%%s", kYellow, kGreen,
                 bar.c_str(), kYellow, percent, kReset);
     g_update_line_open = true;
     std::fflush(stdout);
@@ -768,16 +770,29 @@ static void abandon_update_progress() {
 
 static bool update_loader(const std::string& latest_version) {
     if (!g_quiet) {
-        std::printf("%s[-] 发现新版本 %s，正在云更新...%s\n", kMagenta,
-                    latest_version.c_str(), kReset);
+        std::printf("%s[-] New version %s found, downloading update...%s\n",
+                    kMagenta, latest_version.c_str(), kReset);
         g_update_percent = -1;
         g_update_unknown_tenths = -1;
         g_update_tty = isatty(STDOUT_FILENO) != 0;
         /* The provisional denominator only paints the starting 0% row. */
         render_update_progress(0, 1);
     }
-    const T3Download checksum =
-        t3_download_loader_asset(kLoaderDigestAsset, 4096);
+    T3Download checksum;
+    std::thread checksum_thread;
+    try {
+        checksum_thread = std::thread([&checksum] {
+            checksum = t3_download_loader_asset(kLoaderDigestAsset, 4096);
+        });
+    } catch (const std::system_error&) {
+        /* Fall back to the original serial transfer if no worker is available. */
+    }
+    const T3Download binary = t3_download_loader_asset(
+        kLoaderAsset, kMaxLoaderUpdateBytes, update_progress_callback, nullptr);
+    if (checksum_thread.joinable())
+        checksum_thread.join();
+    else
+        checksum = t3_download_loader_asset(kLoaderDigestAsset, 4096);
     if (!checksum.ok) {
         abandon_update_progress();
         std::string message = "加载器更新失败: " + checksum.error;
@@ -790,8 +805,6 @@ static bool update_loader(const std::string& latest_version) {
         err("加载器更新失败: SHA-256 文件格式无效!");
         return false;
     }
-    const T3Download binary = t3_download_loader_asset(
-        kLoaderAsset, kMaxLoaderUpdateBytes, update_progress_callback, nullptr);
     if (!binary.ok) {
         abandon_update_progress();
         std::string message = "加载器更新下载失败: " + binary.error;
@@ -892,7 +905,7 @@ static bool update_loader(const std::string& latest_version) {
         }
     }
     finish_update_progress();
-    ok("云更新完成，请重新启动加载器");
+    ok("Update complete. Please restart the loader.");
     std::fflush(stdout);
     return true;
 }
