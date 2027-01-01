@@ -184,21 +184,6 @@ jobs:
             echo "::error::release author is ${author}, expected ZhaoSus."
             exit 1
           fi
-          mapfile -t tags < <(gh release list --limit 100 --json tagName --jq '.[].tagName')
-          for tag in "${tags[@]}"; do
-            if [ "$tag" = "$release_tag" ]; then
-              continue
-            fi
-            gh release delete "$tag" --yes --cleanup-tag || true
-          done
-          mapfile -t refs < <(gh api --paginate "repos/$GITHUB_REPOSITORY/git/refs/tags" --jq '.[].ref')
-          for ref in "${refs[@]}"; do
-            tag="${ref#refs/tags/}"
-            if [ "$tag" = "$release_tag" ]; then
-              continue
-            fi
-            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" || true
-          done
 
         if: steps.guard.outputs.skip != 'true'
       - name: Delete incomplete release

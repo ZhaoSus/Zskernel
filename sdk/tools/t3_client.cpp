@@ -43,7 +43,7 @@
 
 namespace {
 
-/* Program credentials for ZhaoSus/zskernel. The APPKEY is shared with the
+/* Program credentials for ZhaoSus/Zskernel. The APPKEY is shared with the
  * console and is necessarily extractable from any client that verifies itself. */
 static const char* const kServerPool[] = {
     "w.t3yanzheng.com",
@@ -1338,7 +1338,7 @@ T3Download t3_download_loader_asset(const std::string& asset_name,
         }
     }
     std::string host = "github.com";
-    std::string path = "/ZhaoSus/zskernel/releases/latest/download/" +
+    std::string path = "/ZhaoSus/Zskernel/releases/latest/download/" +
                        asset_name;
     for (int hop = 0; hop < 6; ++hop) {
         HttpResult response;

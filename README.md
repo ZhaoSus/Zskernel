@@ -1,6 +1,6 @@
-# zskernel
+# Zskernel
 
-This repository (`ZhaoSus/zskernel`) maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), the userspace driver, SDK and loader under `sdk/`, and the release workflows. Every release ships one module per supported KMI, the matching `ZSDriverLoader.sh`, and the SDK built against those same modules.
+This repository (`ZhaoSus/Zskernel`) maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), the userspace driver, SDK and loader under `sdk/`, and the release workflows. Every release ships one module per supported KMI, the matching `ZSDriverLoader.sh`, and the SDK built against those same modules.
 
 ## Build
 
