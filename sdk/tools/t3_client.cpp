@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -73,8 +74,10 @@ static long long monotonic_ms() {
 }
 
 struct ResolveJob {
-    const char* host;
-    const char* port;
+    /* The job outlives the caller after a DNS timeout, so it must own the
+     * lookup strings instead of borrowing std::string::c_str() pointers. */
+    std::string host;
+    std::string port;
     struct addrinfo* result;
     std::atomic<int> done;
 };
@@ -86,7 +89,7 @@ static void* resolve_thread(void* argument) {
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     job->result = nullptr;
-    if (getaddrinfo(job->host, job->port, &hints, &job->result) != 0)
+    if (getaddrinfo(job->host.c_str(), job->port.c_str(), &hints, &job->result) != 0)
         job->result = nullptr;
     job->done.store(1);
     return nullptr;
@@ -96,7 +99,8 @@ static void* resolve_thread(void* argument) {
 static struct addrinfo* resolve_with_timeout(const char* host,
                                              const char* port,
                                              int timeout_ms) {
-    ResolveJob* job = new ResolveJob{host, port, nullptr, 0};
+    ResolveJob* job = new (std::nothrow) ResolveJob{
+        std::string(host), std::string(port), nullptr, 0};
     if (job == nullptr)
         return nullptr;
     pthread_t thread;
