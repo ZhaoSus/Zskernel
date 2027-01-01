@@ -28,7 +28,7 @@ checksum concurrently with the fixed `ZSDriverLoader.sh` asset, verifies HTTPS,
 SHA-256, ELF and `--version`, then atomically replaces the running file. No
 versioned copy is kept; `-q` stays silent while updating. The product, T3 client,
 SDK/CMake and embedded-module versions must rise together with both T3 console
-version fields; the current version is `3.9`.
+version fields; the current version is `3.10`.
 
 ## Observer lifetimes
 
