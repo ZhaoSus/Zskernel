@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(zskernel VERSION 3.7.0 LANGUAGES CXX)
+project(zskernel VERSION 3.8.0 LANGUAGES CXX)
 
 # Kernel modules use the root Makefile; CMake builds the Android userspace SDK.
 add_subdirectory(sdk)

@@ -1,6 +1,6 @@
 # zskernel
 
-This repository (`ZhaoSus/zskernel`) maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), the userspace driver and loader under `sdk/`, and the release workflows. Every release ships one module per supported KMI plus the matching `ZSDriverLoader` built against those same modules.
+This repository (`ZhaoSus/zskernel`) maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), the userspace driver, SDK and loader under `sdk/`, and the release workflows. Every release ships one module per supported KMI, the matching `ZSDriverLoader.sh`, and the SDK built against those same modules.
 
 ## Build
 
@@ -12,56 +12,21 @@ make -j"$(nproc)" KDIR="$KERNEL_SRC"
 
 ## Release assets
 
-CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. The loader is published under the stable name `ZSDriverLoader.sh` with `ZSDriverLoader.sh.sha256`. Pull request archives are available in the `dfm-kernel-modules` workflow artifact.
+CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. Pull request archives are available in the `dfm-kernel-modules` workflow artifact. Each release also publishes `ZSDriverLoader.sh` with `ZSDriverLoader.sh.sha256`, and `zskernel-sdk-arm64-v8a.tar.gz`.
 
-## Loader announcement and version check
+## Loader updates
 
-The native loader fetches its announcement and latest version from the T3
-console before loading a module. The normal banner, menu and successful
-"current version" output are unchanged. The latest version is retrieved from
-T3; on success the non-quiet output reports that the check passed without
-printing either version number. A network or malformed-response failure stops
-the load.
+The native loader checks the T3 announcement and latest version at startup. Without
+a newer version, its original banner, menu and load flow are unchanged. When a
+newer version exists, it adds only an update notice, one live percentage progress
+bar and a completion prompt asking to restart the loader, then exits successfully;
+it does not load a module or re-exec itself.
 
-When T3 reports a newer version, only the update path uses the three-line
-progress UI: an update notice, one live download bar with a percentage, and a
-completion notice asking the user to restart the loader. The loader then exits
-successfully and does not load a module or re-exec itself. Its current-file
-replacement is atomic: the verified download is written to a temporary sibling,
-`fsync`ed, checked with `--version`, renamed over `ZSDriverLoader.sh`, and the
-directory is `fsync`ed. No versioned copy remains. The complete behaviour and
-failure rules are described in [docs/loader-update.md](docs/loader-update.md).
-
-The remote version follows the loader product version, currently `3.7`.
-`kT3ClientVersion` in `sdk/tools/native_loader.cpp`, `DFM_MODULE_VERSION` in
-`dfm_module.h`, and the CMake SDK package version must match the T3 console.
-Increase them together on every release. The T3 program credentials live in
-`sdk/tools/t3_client.cpp`; mbedTLS and the Android system CA store are required
-for the HTTPS connection.
-
-## Touch Aim V2 injection
-
-The Touch Aim V2 ioctl ABI is unchanged; the kernel-side backend now uses an
-S-grade contact model:
-
-- Each press gets a fresh tracking id from a per-boot randomized sequence that
-  never reuses the legacy fixed `666..675` ids. `input.c` filters synthetic
-  frames by an explicit per-CPU in-flight flag instead of tracking-id ranges.
-- Logical aim slots map onto a free physical MT slot at press time and move away
-  from real fingers. Up events are only emitted for synthetic contacts that were
-  announced, and a real finger taking a slot cancels our queued events instead
-  of being overwritten.
-- The MT frame is capability driven: optional `ABS_MT_PRESSURE`,
-  `ABS_MT_TOUCH_MAJOR`, `ABS_MT_TOUCH_MINOR` and `ABS_MT_TOOL_TYPE` axes are only
-  emitted when the bound panel advertises them. Pressure/area learn the panel's
-  real-touch mean, ramp on touchdown and follow a bounded random walk.
-- `BTN_TOUCH` is held while a synthetic contact is on a button-requiring panel
-  and released only when neither real nor synthetic fingers remain.
-- Event-pool overflow lifts already announced synthetic contacts explicitly so
-  no finger can remain stuck; unload/release paths deliver their queued ups
-  immediately.
-- The aim thread jitters its period by ±12.5% and V2 raw coordinates by a few
-  raw units around the smooth path.
+The update downloads the fixed `ZSDriverLoader.sh` asset from the latest release,
+verifies HTTPS, SHA-256, ELF and `--version`, then atomically replaces the running
+file. No versioned copy is kept; `-q` stays silent while updating. The product,
+T3 client, SDK/CMake and embedded-module versions must rise together with both
+T3 console version fields; the current version is `3.8`.
 
 ## Observer lifetimes
 
