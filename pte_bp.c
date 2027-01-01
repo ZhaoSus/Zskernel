@@ -769,11 +769,15 @@ static void remove_hooks(void)
     if (exit_registered) tracepoint_probe_unregister(exit_trace, task_exit, NULL);
     if (sys_registered) tracepoint_probe_unregister(sys_trace, sys_enter, NULL);
     if (signal_registered) tracepoint_probe_unregister(signal_trace, signal_deliver, NULL);
-    /* The header inline captures a direct synchronize_srcu() call before
-     * compat.h can redirect it. Drain through the resolved pointer instead;
-     * this is the same tracepoint_srcu + regular RCU grace period pair. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+    /* Older tracepoint.h captures a direct synchronize_srcu() call before
+     * compat.h can redirect it. Drain through the resolved pointer instead. */
     dfm_synchronize_srcu(&tracepoint_srcu);
     synchronize_rcu();
+#else
+    /* 6.17+ uses Tasks Trace RCU; tracepoint_srcu is no longer declared. */
+    tracepoint_synchronize_unregister();
+#endif
     if (step_registered) step_register_call(false);
     fork_registered = exit_registered = sys_registered = signal_registered = false;
     step_registered = hooks_ready = false;
