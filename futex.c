@@ -406,7 +406,9 @@ long dfm_capabilities(void __user *arg)
     if (req.abi_version != DFM_CAPABILITIES_ABI_VERSION ||
         req.reserved[0] || req.reserved[1]) return -EINVAL;
     req.out_abi_version = DFM_CAPABILITIES_ABI_VERSION;
-    req.out_features = DFM_CAP_REQUIRED | DFM_CAP_FILE_OBSERVER;
+    req.out_features = DFM_CAP_REQUIRED | DFM_CAP_FILE_OBSERVER |
+                       DFM_CAP_FILE_READ_V2 | DFM_CAP_SENSOR_SYSTEMUI |
+                       DFM_CAP_PTE_EXEC;
     if (dfm_sf_avc_ready())
         req.out_features |= DFM_CAP_SF_AVC_BYPASS | DFM_CAP_SF_NETD_SOCKET;
     return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;

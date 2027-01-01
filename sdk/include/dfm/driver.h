@@ -78,11 +78,27 @@ namespace dfm {
     long kgsl_syncsource_peek(int kgsl_fd, uint32_t min_id,
                               dfm_kgsl_syncsource_peek_req& out);
 
+    /* File I/O ABI 2; negative infrastructure status, positive out_errno.
+     * READ accepts absolute paths or a pinned SOURCE_FD, using NONOTIFY open. */
+    long read_file(dfm_file_io_req& request);
+
     bool hwb_info(dfm_hwb_info_req& out);
     bool hwb_slots(int targetTid, dfm_hwb_slots_req& out);
     bool hwb_set(int targetTid, const dfm_hwb_point_req* points, size_t pointCount);
     bool hwb_read(dfm_hwb_snapshot& out);
     bool hwb_clear();
+    /* Persistent UXN execution tracing; negative errno, no fallback. CLEAR is
+     * idempotent. Only the file description that SET the session can read or
+     * clear it. See docs/pte-breakpoints.md for page/stepping restrictions. */
+    long pte_info(dfm_pte_info_req& out);
+    long pte_set(int pid, const uint64_t* addresses, size_t count);
+    // ABI 2: q[32][2]/fpcr/fpsr are valid only when record.fp_status == 0.
+    long pte_read(dfm_pte_snapshot& out);
+    /* Replace persistent rules once; no per-hit communication. generation is
+     * the current READ snapshot's generation. nullptr/count=0 removes rules.
+     * Rules live only as long as the owned PTE session (not across final close). */
+    long pte_rules(uint64_t generation, const dfm_pte_rule* rules, size_t count);
+    long pte_clear();
     /* Raw result of the most recent issued ioctl on this thread (negative errno).
      * Argument validation can fail before issuing an ioctl; do not rely on libc errno. */
     long last_ioctl_result();
@@ -99,12 +115,14 @@ namespace dfm {
                          uint64_t* captured = nullptr);
     bool udp_cap_stop();
 
-    /* Bounded /data/adb file proxy for confined SF workers. */
+    /* Absolute-path NONOTIFY reads; writes retain the /data/adb leaf limit.
+     * No read byte-count ceiling. Pass flags = 0 for writes. CREATE/TRUNCATE return
+     * -EOPNOTSUPP via last_ioctl_result(). Short overwrites retain the tail. */
     bool file_read(const char* path, void* buf, size_t size, size_t& out_size,
                    uint64_t offset = 0, uint64_t* out_file_size = nullptr);
     bool file_write(const char* path, const void* buf, size_t size,
                     size_t& out_size,
-                    uint32_t flags = DFM_FILE_WRITE_CREATE | DFM_FILE_WRITE_TRUNCATE,
+                    uint32_t flags = 0,
                     uint64_t offset = 0, uint64_t* out_file_size = nullptr);
     struct SfGroupGrantInfo {
         long ioctlResult = 0;
@@ -136,6 +154,8 @@ namespace dfm {
     long query_access(int pid, uint64_t addr, mem_query_access_req& out);
     bool supports_process_mem();
     // Restricted system_server/libsensorservice session; caller owns out_fd.
+    // SystemUI uses a root-delegated driver fd and DFM_CAP_SENSOR_SYSTEMUI;
+    // a fresh dfm::init() from an unprivileged process does not grant this role.
     long open_process_mem(int pid, mem_open_process_mem_req& out);
     // Reuses QUERY_ACCESS on the session's bound mm, not a freshly resolved PID.
     long query_process_mem_access(int fd, int pid, uint64_t addr,

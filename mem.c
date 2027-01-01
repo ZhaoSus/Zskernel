@@ -1094,7 +1094,7 @@ static bool ____pa_is_mapped_ram(unsigned long pa)
 
     /* __linearmap_info_arr[] follows memblock region order, and memblock keeps
      * regions sorted by base, so a binary search is valid. Called once per
-     * granule from nc_memrw(); the linear scan cost 30-60 ns/granule. */
+     * granule from nc_memwrite_kernel(); the linear scan cost 30-60 ns/granule. */
     while (lo < hi) {
         unsigned long mid = lo + (hi - lo) / 2;
         unsigned long base = __linearmap_info_arr[mid].phys;
@@ -1251,56 +1251,7 @@ static unsigned long follow_phys_fast(struct mm_struct *mm, unsigned long virt, 
     }
 }
 
-/* ---- nc_memrw + access_remote_vm_nc ---- */
-
-static ssize_t nc_memrw(struct mm_struct *mm, unsigned long addr, char __user *buf,
-                        size_t count, int write)
-{
-    ssize_t copied = 0;
-
-    /* Writes through the NC alias bypass every VMA permission and COW check
-     * and would be arbitrary physical memory writes. No caller needs them
-     * (access_remote_vm_nc* always pass write=0), so fail closed. */
-    if (write)
-        return -EOPNOTSUPP;
-
-    while (count > 0) {
-        size_t this_len = size_inside_page(addr, count);
-        unsigned long attr;
-        unsigned long phys = follow_phys_fast(mm, addr, &this_len, &attr);
-        unsigned long virt;
-        size_t failed_len;
-
-        if (phys == ~0UL)
-            break;
-
-        this_len = min(this_len, count);
-        /* MT_NORMAL (WB) pages are coherent through the kernel linear alias:
-         * read them there and skip the per-granule NC rwsem + memblock scan.
-         * Anything else -- NC, device, or an unknown attribute -- stays on
-         * the NC path. */
-        if (attr == PTE_ATTRINDX(MT_NORMAL) &&
-            ____pa_is_mapped_ram(phys) && pfn_valid(PFN_DOWN(phys)))
-            virt = (unsigned long)phys_to_virt(phys);
-        else
-            virt = ____phys_to_virt_nc(phys);
-        if (!virt)
-            break;
-
-        failed_len = __copy_to_user(buf, (void *)virt, this_len);
-        if (failed_len) {
-            copied += this_len - failed_len;
-            break;
-        }
-
-        buf += this_len;
-        addr += this_len;
-        copied += this_len;
-        count -= this_len;
-    }
-
-    return copied;
-}
+/* ---- NC write path (mem_write_kernel) ---- */
 
 /* DminLine: CTR_EL0[19:16]，最小 D/统一 cache 行长(log2 字数)。
  * DC CVAC 一次只清包含该 VA 的那一条 line，by-VA 循环步长必须用最小行长，
@@ -1310,118 +1261,6 @@ static inline unsigned long dcache_min_line(void)
     unsigned long ctr;
     asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
     return 4UL << ((ctr >> 16) & 0xf);
-}
-
-static ssize_t nc_memrw_cache(struct mm_struct *mm, unsigned long addr, char __user *buf,
-                              size_t count, int write)
-{
-    ssize_t copied = 0;
-
-    /* See nc_memrw(): never expose the write direction of the NC alias. */
-    if (write)
-        return -EOPNOTSUPP;
-
-    while (count > 0) {
-        size_t this_len = size_inside_page(addr, count);
-        unsigned long attr;
-        unsigned long phys = follow_phys_fast(mm, addr, &this_len, &attr);
-        unsigned long virt;
-        size_t failed_len;
-        bool cached;
-
-        if (phys == ~0UL)
-            break;
-
-        this_len = min(this_len, count);
-        cached = attr == PTE_ATTRINDX(MT_NORMAL) &&
-                 ____pa_is_mapped_ram(phys) && pfn_valid(PFN_DOWN(phys));
-        if (cached)
-            virt = (unsigned long)phys_to_virt(phys);
-        else
-            virt = ____phys_to_virt_nc(phys);
-        if (!virt)
-            break;
-
-        if (!cached && ____pa_is_mapped_ram(phys) &&
-            pfn_valid(PFN_DOWN(phys))) {
-            /* The NC alias is not coherent with the target cached view, so
-             * clean the target lines to PoC before reading through it. Device
-             * and reserved PFNs are not in the linear map; dc cvac on the
-             * corresponding phys_to_virt() address would fault. The read below
-             * then fails safe through ____phys_to_virt_nc(). pfn_valid() is
-             * not enough on >=6.6 (generic sparsemem returns true for NOMAP
-             * PFNs), so require the linear-map membership check too. */
-            unsigned long line = dcache_min_line();
-            unsigned long c_va = (unsigned long)phys_to_virt(phys);
-            unsigned long s = c_va & ~(line - 1);
-            unsigned long e = (c_va + this_len + line - 1) & ~(line - 1);
-            unsigned long va;
-
-            for (va = s; va < e; va += line)
-                asm volatile("dc cvac, %0" : : "r"(va) : "memory");
-            asm volatile("dsb sy" : : : "memory");
-        }
-
-        failed_len = __copy_to_user(buf, (void *)virt, this_len);
-        if (failed_len) {
-            copied += this_len - failed_len;
-            break;
-        }
-
-        buf += this_len;
-        addr += this_len;
-        copied += this_len;
-        count -= this_len;
-    }
-
-    return copied;
-}
-
-static ssize_t nc_memread_kernel(struct mm_struct *mm, unsigned long addr, char *buf,
-                                 size_t count)
-{
-    ssize_t copied = 0;
-
-    while (count > 0) {
-        size_t this_len = size_inside_page(addr, count);
-        unsigned long attr;
-        unsigned long phys = follow_phys_fast(mm, addr, &this_len, &attr);
-        unsigned long virt;
-        bool cached;
-
-        if (phys == ~0UL)
-            break;
-
-        this_len = min(this_len, count);
-        cached = attr == PTE_ATTRINDX(MT_NORMAL) &&
-                 ____pa_is_mapped_ram(phys) && pfn_valid(PFN_DOWN(phys));
-        virt = cached ? (unsigned long)phys_to_virt(phys)
-                      : ____phys_to_virt_nc(phys);
-        if (!virt)
-            break;
-
-        if (!cached && ____pa_is_mapped_ram(phys) &&
-            pfn_valid(PFN_DOWN(phys))) {
-            unsigned long line = dcache_min_line();
-            unsigned long c_va = (unsigned long)phys_to_virt(phys);
-            unsigned long s = c_va & ~(line - 1);
-            unsigned long e = (c_va + this_len + line - 1) & ~(line - 1);
-            unsigned long va;
-
-            for (va = s; va < e; va += line)
-                asm volatile("dc cvac, %0" : : "r"(va) : "memory");
-            asm volatile("dsb sy" : : : "memory");
-        }
-
-        memcpy(buf, (void *)virt, this_len);
-
-        buf += this_len;
-        addr += this_len;
-        copied += this_len;
-        count -= this_len;
-    }
-
-    return copied;
 }
 
 /* Write through the kernel's linear/NC alias.  This bypasses VMA permissions
@@ -1478,104 +1317,21 @@ static ssize_t nc_memwrite_kernel(struct mm_struct *mm, unsigned long addr,
 	return copied;
 }
 
-/* Fault in every page intersected by [buf, buf + len): one zero byte per page,
- * the same trick fault_in_pages_writeable() uses (the range was access_ok()ed
- * already). Stepping by PAGE_SIZE from an unaligned base would miss the last
- * page the range crosses, which is where a pending-writer rwsem deadlock would
- * then happen. */
-static int prefault_user_write(char __user *buf, size_t len)
-{
-    unsigned long start = (unsigned long)buf;
-    unsigned long end = start + len;
-    unsigned long p;
+/* Locked resident RAM copies plus swap-cache backing reads. */
+#include "mem_read_backend.h"
 
-    if (!len)
-        return 0;
-    if (put_user((char)0, buf))
-        return -EFAULT;
-    for (p = (start + PAGE_SIZE) & PAGE_MASK; p < end; p += PAGE_SIZE) {
-        if (put_user((char)0, (char __user *)p))
-            return -EFAULT;
-    }
-    return 0;
-}
-
-static ssize_t access_remote_vm_nc(pid_t vpid, unsigned long target, char __user *buffer,
-                                   size_t count, int write)
+static long access_remote_vm_read(pid_t pid, unsigned long address,
+                                  void __user *buffer, size_t count, bool clean)
 {
-    ssize_t result = -ESRCH;
-    struct task_struct *task;
+    struct task_struct *task = mem_find_get_task(pid);
     struct mm_struct *mm;
-
-    task = mem_find_get_task(vpid);
-    if (!task)
-        return result;
-
+    long result;
+    if (!task) return -ESRCH;
     mm = get_task_mm(task);
-    if (!mm) {
-        put_task_struct(task);
-        return -EINVAL;
-    }
-
-    if (!access_ok(buffer, count)) {
-        result = -EFAULT;
-        goto out;
-    }
-
-    /* Pre-touch only when the target is the caller mm: only that case can
-     * recurse on the mmap_lock we are about to hold. The prefault writes a
-     * zero byte per page, so doing it for cross-process reads silently
-     * corrupts the caller buffer when the read later fails. */
-    if (mm == current->mm && prefault_user_write(buffer, count)) {
-        result = -EFAULT;
-        goto out;
-    }
-
-    mmap_read_lock(mm);
-    result = nc_memrw(mm, target, buffer, count, write);
-    mmap_read_unlock(mm);
-
-out:
-    mmput(mm);
     put_task_struct(task);
-    return result;
-}
-
-static ssize_t access_remote_vm_nc_cache(pid_t vpid, unsigned long target, char __user *buffer,
-                                         size_t count, int write)
-{
-    ssize_t result = -ESRCH;
-    struct task_struct *task;
-    struct mm_struct *mm;
-
-    task = mem_find_get_task(vpid);
-    if (!task)
-        return result;
-
-    mm = get_task_mm(task);
-    if (!mm) {
-        put_task_struct(task);
-        return -EINVAL;
-    }
-
-    if (!access_ok(buffer, count)) {
-        result = -EFAULT;
-        goto out;
-    }
-
-    /* See access_remote_vm_nc(): only same-mm destinations can recurse. */
-    if (mm == current->mm && prefault_user_write(buffer, count)) {
-        result = -EFAULT;
-        goto out;
-    }
-
-    mmap_read_lock(mm);
-    result = nc_memrw_cache(mm, target, buffer, count, write);
-    mmap_read_unlock(mm);
-
-out:
+    if (!mm) return -ESRCH;
+    result = mem_copy_range(mm, address, (void *)buffer, count, true, clean);
     mmput(mm);
-    put_task_struct(task);
     return result;
 }
 
@@ -1636,18 +1392,8 @@ long mem_read_ctx_read(struct mem_read_ctx *ctx, uint64_t addr,
     if (size == 0 || size > (4 * 1024 * 1024))
         return -EINVAL;
 
-    /* follow_phys_fast() walks ctx->mm's page tables; hold the read lock so a
-     * concurrent munmap/exit in the target cannot free a table under us. No
-     * user copy happens inside, so nothing can fault while locked. */
-    mmap_read_lock(ctx->mm);
-    ret = nc_memread_kernel(ctx->mm, (unsigned long)addr, buf, size);
-    mmap_read_unlock(ctx->mm);
-    if (ret < 0)
-        return ret;
-    if ((uint64_t)ret != size)
-        return -EFAULT;
-
-    return 0;
+    ret = mem_copy_range(ctx->mm, (unsigned long)addr, buf, size, false, false);
+    return ret;
 }
 
 void mem_read_ctx_release(struct mem_read_ctx *ctx)
@@ -1915,13 +1661,8 @@ long mem_read(void __user *arg)
     if (req.size == 0 || req.size > (4 * 1024 * 1024))
         return -EINVAL;
 
-    ret = access_remote_vm_nc(req.pid, req.addr, (char __user *)req.buf, req.size, 0);
-    if (ret < 0)
-        return ret;
-    if ((uint64_t)ret != req.size)
-        return -EFAULT;
-
-    return 0;
+    ret = access_remote_vm_read(req.pid, req.addr, (void __user *)req.buf, req.size, false);
+    return ret;
 }
 
 long mem_read_cache(void __user *arg)
@@ -1935,19 +1676,15 @@ long mem_read_cache(void __user *arg)
     if (req.size == 0 || req.size > (4 * 1024 * 1024))
         return -EINVAL;
 
-    ret = access_remote_vm_nc_cache(req.pid, req.addr, (char __user *)req.buf, req.size, 0);
-    if (ret < 0)
-        return ret;
-    if ((uint64_t)ret != req.size)
-        return -EFAULT;
-
-    return 0;
+    ret = access_remote_vm_read(req.pid, req.addr, (void __user *)req.buf, req.size, true);
+    return ret;
 }
 
-/* Batch read: one syscall resolves the target task/mm and takes
- * mmap_read_lock() once for up to MEM_BATCH_MAX_SEGS short reads, amortizing
- * the fixed per-call overhead of MEM_IOC_READ. Per-segment failures are
- * reported in-band (err/out_len); the ioctl returns 0 once accepted. */
+/* Batch read: one syscall resolves the target task/mm once for up to
+ * MEM_BATCH_MAX_SEGS short reads. Each segment uses the shared locked
+ * resident/swap reader so I/O sleeps and usercopies never hold mmap_lock.
+ * Per-segment failures are reported in-band (err/out_len); the ioctl returns
+ * 0 once accepted. A failed segment discards its whole output. */
 long mem_read_batch(void __user *arg)
 {
     struct mem_batch_req req;
@@ -1998,47 +1735,27 @@ long mem_read_batch(void __user *arg)
     }
 
     mm = get_task_mm(task);
+    put_task_struct(task);
     if (!mm) {
-        put_task_struct(task);
         ret = -EINVAL;
         goto out_free;
     }
 
-    /* Pre-touch every destination before taking mmap_lock: a page fault in
-     * the __copy_to_user() calls below would take the caller mm mmap_lock
-     * again and can deadlock against a pending writer. An unusable buffer is
-     * reported for that segment only; the remaining segments still proceed. */
     for (i = 0; i < req.count; i++) {
-        if (!access_ok((char __user *)segs[i].buf, segs[i].len) ||
-            (mm == current->mm &&
-             prefault_user_write((char __user *)segs[i].buf, segs[i].len))) {
-            segs[i].err = -EFAULT;
-            continue;
-        }
-    }
+        long rc;
 
-    mmap_read_lock(mm);
-    for (i = 0; i < req.count; i++) {
-        ssize_t got;
-
-        if (segs[i].err)
-            continue;
-        got = nc_memrw(mm, (unsigned long)segs[i].addr,
-                       (char __user *)segs[i].buf, segs[i].len, 0);
-        if (got < 0) {
+        rc = mem_copy_range(mm, (unsigned long)segs[i].addr,
+                            (char __user *)segs[i].buf, segs[i].len,
+                            true, false);
+        if (rc) {
             segs[i].out_len = 0;
-            segs[i].err = (int32_t)got;
-        } else if ((uint64_t)got == segs[i].len) {
-            segs[i].out_len = segs[i].len;
+            segs[i].err = (int32_t)rc;
         } else {
-            segs[i].out_len = (uint32_t)got;
-            segs[i].err = -EFAULT;
+            segs[i].out_len = segs[i].len;
         }
         total += segs[i].out_len;
     }
-    mmap_read_unlock(mm);
     mmput(mm);
-    put_task_struct(task);
 
     if (copy_to_user((char __user *)req.segs, segs, segs_size)) {
         ret = -EFAULT;
@@ -2118,6 +1835,7 @@ int mem_core_init(void)
 
     init_rwsem(&__linearmap_rwlock);
     g_linearmap_inited = true;
+    bp_backing_init();
 
     {
         int ret = create_linearmap();

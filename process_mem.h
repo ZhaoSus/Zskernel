@@ -3,7 +3,9 @@
 
 #include <linux/types.h>
 
-long mem_open_process_mem(void __user *arg);
+struct file;
+bool dfm_is_systemui_caller(struct file *driver_file);
+long mem_open_process_mem(struct file *driver_file, void __user *arg);
 bool process_mem_in_use(void);
 
 #endif
