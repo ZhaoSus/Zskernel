@@ -119,6 +119,13 @@ static struct user_fpsimd_state live_fp;
 static bool supports_fp = true;
 static int preserve_calls;
 static bool system_supports_fpsimd(void) { return supports_fp; }
+/* Host model has no ARM NEON scope; the kernel-only compatibility path is
+ * intentionally unavailable here. */
+static int dfm_read_live_fpsimd(struct user_fpsimd_state *out)
+{
+    (void)out;
+    return -EOPNOTSUPP;
+}
 static void preserve_mock(void) {
     ++preserve_calls;
     current->thread.uw.fpsimd_state = live_fp;
