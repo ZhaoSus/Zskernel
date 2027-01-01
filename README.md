@@ -33,7 +33,7 @@ behind. Failure at any step keeps the old loader and stops the load, so retry
 after the release/CDN or T3 state is corrected. A restart guard prevents an
 update loop if the remote version still does not match after replacement.
 
-The remote version follows the loader product version, currently `3.5`.
+The remote version follows the loader product version, currently `3.6`.
 `kT3ClientVersion` in `sdk/tools/native_loader.cpp`, `DFM_MODULE_VERSION` in
 `dfm_module.h`, and the CMake SDK package version must match the T3 console.
 Increase them together on every release. The T3 program credentials live in

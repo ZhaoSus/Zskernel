@@ -500,7 +500,10 @@ static bool https_get_once(const char* host, const std::string& path,
             goto out;
     }
     {
-        char header[768];
+        // GitHub redirects release downloads to a signed URL (~900 bytes).
+        // parse_update_location accepts up to 2048 bytes, so leave room for
+        // the request line and headers.
+        char header[4096];
         const int length =
             std::snprintf(header, sizeof(header),
                           "GET %s HTTP/1.1\r\nHost: %s\r\n"
