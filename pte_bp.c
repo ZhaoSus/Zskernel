@@ -36,6 +36,7 @@
 #include "abi.h"
 #include "compat.h"
 #include "dfm_log.h"
+#include "fpsimd_compat.h"
 #include "process_mem.h"
 #include "pte_bp.h"
 #include "pte_bp_policy.h"
@@ -294,7 +295,11 @@ NOKPROBE_SYMBOL(softstep_pre);
 static __nocfi int capture_fpsimd(struct user_fpsimd_state *out)
 {
     memset(out, 0, sizeof(*out));
-    if (!preserve_user_fpsimd || !system_supports_fpsimd()) return -EOPNOTSUPP;
+    if (!system_supports_fpsimd()) return -EOPNOTSUPP;
+    if (!preserve_user_fpsimd)
+        /* No symbol dependency on the newest kernels: save through the
+         * architected NEON scope, with encoded FPCR/FPSR accesses. */
+        return dfm_read_live_fpsimd(out);
     preserve_user_fpsimd();
     if (sync_user_fpsimd) sync_user_fpsimd(current);
     memcpy(out, &current->thread.uw.fpsimd_state, sizeof(*out));
