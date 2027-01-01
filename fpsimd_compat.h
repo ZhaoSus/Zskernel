@@ -143,6 +143,16 @@ static __always_inline void dfm_ksimd_end(struct dfm_ksimd_context *ctx)
 #endif
 }
 
+/* The live-register fallback needs the kernel-mode NEON scope. */
+static __always_inline bool dfm_fpsimd_fallback_ready(void)
+{
+#ifdef CONFIG_KERNEL_MODE_NEON
+	return true;
+#else
+	return false;
+#endif
+}
+
 /*
  * Read a live task's low-128-bit FPSIMD view. The caller must be in task
  * context with its registers loaded; a foreign CPU view is not a valid source.
