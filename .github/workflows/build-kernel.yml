@@ -242,7 +242,7 @@ jobs:
           cmake --build build/native --target ZSLoaderDriver --parallel "$(nproc)"
           mkdir -p out
           # Stable asset name: the loader updates this same file in place.
-          loader="ZSDriverLoader.sh"
+          loader="ZSDriverLoader-x.sh"
           install -m 0755 build/native/ZSLoaderDriver "out/$loader"
           "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug "out/$loader"
           file "out/$loader" || true
@@ -253,8 +253,8 @@ jobs:
         with:
           name: zskernel-native-loader
           path: |
-            out/ZSDriverLoader.sh
-            out/ZSDriverLoader.sh.sha256
+            out/ZSDriverLoader-x.sh
+            out/ZSDriverLoader-x.sh.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -334,8 +334,8 @@ jobs:
           path: |
             out/zskernel-arm64-v8a.tar.gz
             out/zskernel-arm64-v8a.tar.gz.sha256
-            out/ZSDriverLoader.sh
-            out/ZSDriverLoader.sh.sha256
+            out/ZSDriverLoader-x.sh
+            out/ZSDriverLoader-x.sh.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -393,8 +393,8 @@ jobs:
             out/*.tar.gz.sha256
             out/*.ko.zip
             out/*.ko.zip.sha256
-            out/ZSDriverLoader.sh
-            out/ZSDriverLoader.sh.sha256
+            out/ZSDriverLoader-x.sh
+            out/ZSDriverLoader-x.sh.sha256
           )
           gh release upload "$RELEASE_TAG" "${files[@]}"
 

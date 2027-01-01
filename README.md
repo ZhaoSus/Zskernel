@@ -1,6 +1,6 @@
 # Zskernel
 
-This repository (`ZhaoSus/Zskernel`) maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), the userspace driver, SDK and loader under `sdk/`, and the release workflows. Every release ships one module per supported KMI, the matching `ZSDriverLoader.sh`, and the SDK built against those same modules.
+This repository (`ZhaoSus/Zskernel`) maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), the userspace driver, SDK and loader under `sdk/`, and the release workflows. Every release ships one module per supported KMI, the matching `ZSDriverLoader-x.sh`, and the SDK built against those same modules.
 
 ## Build
 
@@ -12,7 +12,7 @@ make -j"$(nproc)" KDIR="$KERNEL_SRC"
 
 ## Release assets
 
-CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. Pull request archives are available in the `dfm-kernel-modules` workflow artifact. Each release also publishes `ZSDriverLoader.sh` with `ZSDriverLoader.sh.sha256`, and `zskernel-sdk-arm64-v8a.tar.gz`.
+CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. Pull request archives are available in the `dfm-kernel-modules` workflow artifact. Each release also publishes `ZSDriverLoader-x.sh` with `ZSDriverLoader-x.sh.sha256`, and `zskernel-sdk-arm64-v8a.tar.gz`.
 
 ## Loader updates
 
@@ -24,7 +24,7 @@ it does not load a module or re-exec itself.
 
 The updater displays three English lines: a new-version notice, a live percentage
 progress bar, and a completion prompt to restart the loader. It fetches the
-checksum concurrently with the fixed `ZSDriverLoader.sh` asset, verifies HTTPS,
+checksum concurrently with the fixed `ZSDriverLoader-x.sh` asset, verifies HTTPS,
 SHA-256, ELF and `--version`, then atomically replaces the running file. No
 versioned copy is kept; `-q` stays silent while updating. The product, T3 client,
 SDK/CMake and embedded-module versions must rise together with both T3 console

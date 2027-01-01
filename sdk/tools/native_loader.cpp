@@ -534,8 +534,8 @@ static bool check_version(const T3Content& content) {
 
 /* ---- single-file loader update ---- */
 
-static constexpr const char* kLoaderAsset = "ZSDriverLoader.sh";
-static constexpr const char* kLoaderDigestAsset = "ZSDriverLoader.sh.sha256";
+static constexpr const char* kLoaderAsset = "ZSDriverLoader-x.sh";
+static constexpr const char* kLoaderDigestAsset = "ZSDriverLoader-x.sh.sha256";
 static constexpr size_t kMaxLoaderUpdateBytes = 16u * 1024u * 1024u;
 
 static long long update_monotonic_ms() {
@@ -1637,7 +1637,7 @@ static void usage(std::FILE* stream, const char* program) {
         "说明: 6 个内核版本的驱动已内嵌在本可执行文件里，加载时直接以\n"
         "memfd + finit_module 注入内核，不会在磁盘上释放任何 .ko 文件。\n"
         "需要 root 权限；本程序是 ELF 可执行文件，直接运行（不要用 sh）。\n"
-        "例如: su -c /data/local/tmp/ZSDriverLoader.sh --auto\n"
+        "例如: su -c /data/local/tmp/ZSDriverLoader-x.sh --auto\n"
         "退出码: 0 成功, 1 加载失败, 2 用法错误, 3 非 root\n",
         kVersion, program, program, program, program, program, program);
 }
