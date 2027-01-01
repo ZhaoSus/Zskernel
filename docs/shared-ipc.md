@@ -43,7 +43,8 @@ undetectable, even to unprivileged observers.
   object and do not inherit an established mapping. Ordinary payload copies
   outside the channel are the application's responsibility.
 - No filesystem pathname, global shared-memory name or discovery entry is
-  created by the SDK. The descriptive memfd label is not a secret. Normal
+  created by the SDK. The memfd label is deliberately empty; it still
+  appears as the usual anonymous memfd entry in procfs. Normal
   procfs permissions, SELinux and other kernel security checks remain enabled.
   Non-dumpable processes are protected against ordinary same-UID ptrace/procfs
   reads; applications must not override that protection or leak descriptors.

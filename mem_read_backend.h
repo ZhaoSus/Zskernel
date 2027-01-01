@@ -6,6 +6,8 @@
 #include <linux/swap.h>
 #include <linux/swapops.h>
 
+#include "dfm_log.h"
+
 /* Adapted from Qdrive/bpDrive-main under Apache-2.0; see
  * docs/third-party/Qdrive-NOTICE.md. Included in mem.c after RAM alias setup.
  * Modifications: unified errno-preserving DFM reads and locked resident copies.
@@ -72,13 +74,13 @@ static void bp_backing_init(void)
 #endif
     if (!bp_bk_cache_fn || !bp_bk_duplicate_fn || !bp_bk_free_fn ||
         !bp_bk_lock_fn || !bp_bk_unlock_fn)
-        pr_warn("dfm: swap backing unavailable cache=%d duplicate=%d free=%d lock=%d unlock=%d\n",
+        dfm_warn("dfm: swap backing unavailable cache=%d duplicate=%d free=%d lock=%d unlock=%d\n",
                 !!bp_bk_cache_fn, !!bp_bk_duplicate_fn, !!bp_bk_free_fn,
                 !!bp_bk_lock_fn, !!bp_bk_unlock_fn);
 #elif !defined(CONFIG_SWAP)
-    pr_warn("dfm: swap backing unavailable: CONFIG_SWAP is disabled\n");
+    dfm_warn("dfm: swap backing unavailable: CONFIG_SWAP is disabled\n");
 #else
-    pr_warn("dfm: swap backing unavailable: reader ABI was not recognized at build time\n");
+    dfm_warn("dfm: swap backing unavailable: reader ABI was not recognized at build time\n");
 #endif
 }
 

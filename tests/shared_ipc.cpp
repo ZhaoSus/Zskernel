@@ -103,7 +103,8 @@ std::uintptr_t ipc_mapping() {
     char line[1024];
     unsigned long start = 0;
     while (std::fgets(line, sizeof(line), maps)) {
-        if (std::strstr(line, "memfd:zskernel-ipc")) {
+        if (std::strstr(line, "memfd:")) {
+            CHECK(!std::strstr(line, "zskernel") && !std::strstr(line, "enkernel"));
             CHECK(std::sscanf(line, "%lx-", &start) == 1);
             break;
         }

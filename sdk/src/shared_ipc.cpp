@@ -221,7 +221,7 @@ int SharedIpc::offer(int socket, int expected_pid, std::uint32_t expected_uid) {
     if (result) return result;
     const std::size_t size = region_size();
     if (!size) return -EINVAL;
-    Fd fd(static_cast<int>(syscall(__NR_memfd_create, "zskernel-ipc",
+    Fd fd(static_cast<int>(syscall(__NR_memfd_create, "",
                                   MFD_CLOEXEC | MFD_ALLOW_SEALING)));
     if (fd.value < 0) return -errno;
     if (ftruncate(fd.value, static_cast<off_t>(size)) ||

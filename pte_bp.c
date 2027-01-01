@@ -35,6 +35,7 @@
 #include <asm/sysreg.h>
 #include "abi.h"
 #include "compat.h"
+#include "dfm_log.h"
 #include "process_mem.h"
 #include "pte_bp.h"
 #include "pte_bp_policy.h"
@@ -619,7 +620,7 @@ static void stop_session(void)
         if (!rc) break;
         /* Final file release cannot reject teardown. Keep references and the
          * step hook alive until no task can return with an orphaned step. */
-        pr_err_ratelimited("dfm: PTE step teardown failed %d; retrying safely\n", rc);
+        dfm_err_ratelimited("dfm: PTE step teardown failed %d; retrying safely\n", rc);
         msleep(20);
     }
     for (i = 0; i < DFM_PTE_MAX_STEPPERS; ++i) if (s->steps[i].task) {
@@ -756,7 +757,7 @@ static void remove_hooks(void)
             rc = dfm_patch_pointer(&fault_table[13 + i].fn, original_fault[i], fault_wrappers[i]);
             if (rc && READ_ONCE(fault_table[13 + i].fn) == original_fault[i]) rc = 0;
             if (rc) {
-                pr_err_ratelimited("dfm: PTE fault hook restore failed %d; waiting for detach\n", rc);
+                dfm_err_ratelimited("dfm: PTE fault hook restore failed %d; waiting for detach\n", rc);
                 msleep(20);
             }
         } while (rc);
