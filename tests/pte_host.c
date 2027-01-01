@@ -31,6 +31,7 @@ typedef int spinlock_t;
 #define ESR_ELx_EC_SOFTSTP_LOW 0x32
 #define __nocfi
 #define NOKPROBE_SYMBOL(name)
+#define dfm_err_ratelimited(...) do { } while (0)
 #define __user
 #define TASK_SIZE (1ULL << 48)
 #define GFP_KERNEL 0
