@@ -1,6 +1,6 @@
 # Zskernel
 
-This repository (`ZhaoSus/Zskernel`) maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), the userspace driver, SDK and loader under `sdk/`, and the release workflows. Every release ships one module per supported KMI, the matching `ZSDriverLoader-x.sh`, and the SDK built against those same modules.
+This repository maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), and the module release workflow. The userspace driver, loader, and tools are maintained in `dfm-plus-gongyi`.
 
 ## Build
 
@@ -12,23 +12,7 @@ make -j"$(nproc)" KDIR="$KERNEL_SRC"
 
 ## Release assets
 
-CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. Pull request archives are available in the `dfm-kernel-modules` workflow artifact. Each release also publishes `ZSDriverLoader-x.sh` with `ZSDriverLoader-x.sh.sha256`, and `zskernel-sdk-arm64-v8a.tar.gz`.
-
-## Loader updates
-
-The native loader checks the T3 announcement and latest version at startup. Without
-a newer version, its original banner, menu and load flow are unchanged. When a
-newer version exists, it adds only an update notice, one live percentage progress
-bar and a completion prompt asking to restart the loader, then exits successfully;
-it does not load a module or re-exec itself.
-
-The updater displays three English lines: a new-version notice, a live percentage
-progress bar, and a completion prompt to restart the loader. It fetches the
-checksum concurrently with the fixed `ZSDriverLoader-x.sh` asset, verifies HTTPS,
-SHA-256, ELF and `--version`, then atomically replaces the running file. No
-versioned copy is kept; `-q` stays silent while updating. The product, T3 client,
-SDK/CMake and embedded-module versions must rise together with both T3 console
-version fields; the current version is `4.5`.
+CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. Pull request archives are available in the `dfm-kernel-modules` workflow artifact.
 
 ## Observer lifetimes
 
@@ -114,12 +98,9 @@ Preparation returns an error while a driver client, process-memory session, lega
 
 The optional `DFM_CAP_FILE_OBSERVER` capability supplies invocation-scoped observer
 FDs. Their query ioctl returns file metadata and native `SEEK_DATA`/`SEEK_HOLE`
-results, with separate transport errors and guest errno. Queries borrow target file
-references for one invocation; observer sessions retain only address-derived
-identity tokens, not open file references. Tokens are local to the session and
-preserve aliases of files live during it; reuse of a released file address
-within the session is not distinguished. Observers hold their parent driver
-client until release, so unload cannot overtake a query.
+results, with separate transport errors and guest errno. Pinned target file
+references provide opaque identities shared by duplicated FDs. Observers hold
+their parent driver client until release, so unload cannot overtake a query.
 
 Supported file-operation profiles follow `kernel_draw/io/kd_file.c`. F2FS sparse
 queries use a verified independent `O_PATH` cursor, preserving the target open
