@@ -81,6 +81,9 @@ static void kfree(void *p){if(p){--allocs;free(p);}}
 static const struct cred *override_creds(const struct cred *c){assert(active==&caller&&c==&proxy);active=c;return &caller;}
 static void revert_creds(const struct cred *c){assert(active==&proxy&&c==&caller);active=c;}
 static const struct cred *current_cred(void){return active;}
+static unsigned host_uid;
+static unsigned __kuid_val(unsigned uid){return uid;}
+static unsigned current_uid(void){return host_uid;}
 static void *mnt_idmap(void *m){return m;}
 static int inode_permission(void *m,struct inode *n,int mask){(void)m;(void)n;(void)mask;++permissions;return -EACCES;}
 static int kern_path(const char *name,int flags,struct path *p){assert(name[0]=='/'&&flags==LOOKUP_FOLLOW);p->dentry=&node;p->mnt=NULL;return 0;}
@@ -110,6 +113,9 @@ static void clean(void){assert(refs==0&&allocs==0&&active==&caller&&original.f_p
 int main(void){
  struct dfm_file_io_req r=request(DFM_FILE_READ_SOURCE_FD|DFM_FILE_READ_INFO);
  assert(dfm_file_read(&r)==0&&!r.out_errno&&r.out_position==7&&r.out_inode==20&&r.out_max_offset==INT64_MAX&&opens==0);clean();
+ host_uid=1001;assert(dfm_file_read(&r)==-EACCES);clean();
+ host_uid=1000;assert(dfm_file_read(&r)==0&&r.out_inode==20);clean();
+ host_uid=0;
  for(int mode=0;mode<2;++mode){
   r=request(mode?DFM_FILE_READ_SOURCE_FD:0);r.buf=(uintptr_t)bytes;r.size=sizeof(bytes);
   node.size=sizeof(bytes);assert(dfm_file_read(&r)==0&&!r.out_errno&&r.out_size==sizeof(bytes)&&alloc_size==PAGE_SIZE);clean();
