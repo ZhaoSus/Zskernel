@@ -34,7 +34,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
-#include "t3_client.h"
+#include "zs_client.h"
 
 #if defined(ZSKERNEL_EMBEDDED_MODULES)
 #include "dfm_native_modules.h"
@@ -501,7 +501,7 @@ static bool decode_and_verify(const embedded_module& module,
 /* ---- verification announcement and version check ---- */
 
 /* Keep in sync with the verification console version and bump on every release. */
-static constexpr const char* kT3ClientVersion = "4.5";
+static constexpr const char* kZsClientVersion = "4.5";
 
 /* Strict "major[.minor[.patch]]" parse: digits only, max 9 digits per part. */
 static bool parse_version(const std::string& text, int out[3]) {
@@ -549,7 +549,7 @@ static int compare_version(const std::string& left, const std::string& right) {
     return 0;
 }
 
-static bool check_version(const T3Content& content) {
+static bool check_version(const ZsContent& content) {
     if (!content.version_ok) {
         warn("无法连接服务器");
         if (!g_quiet && !content.version_error.empty()) {
@@ -563,10 +563,10 @@ static bool check_version(const T3Content& content) {
         err("驱动版本验证失败,版本号格式无效!");
         return false;
     }
-    if (compare_version(kT3ClientVersion, content.latest_version) > 0) {
+    if (compare_version(kZsClientVersion, content.latest_version) > 0) {
         if (!g_quiet) {
             std::printf("%s[-] 当前版本: %s  最新版本: %s%s\n",
-                        kYellow, kT3ClientVersion,
+                        kYellow, kZsClientVersion,
                         content.latest_version.c_str(), kReset);
         }
         err("发现新版本,请更新后重试!");
@@ -835,21 +835,21 @@ static bool update_loader(const std::string& latest_version) {
         /* The provisional denominator only paints the starting 0% row. */
         render_update_progress(0, 1);
     }
-    T3Download checksum;
+    ZsDownload checksum;
     std::thread checksum_thread;
     try {
         checksum_thread = std::thread([&checksum] {
-            checksum = t3_download_loader_asset(kLoaderDigestAsset, 4096);
+            checksum = zs_download_loader_asset(kLoaderDigestAsset, 4096);
         });
     } catch (const std::system_error&) {
         /* Fall back to the original serial transfer if no worker is available. */
     }
-    const T3Download binary = t3_download_loader_asset(
+    const ZsDownload binary = zs_download_loader_asset(
         kLoaderAsset, kMaxLoaderUpdateBytes, update_progress_callback, nullptr);
     if (checksum_thread.joinable())
         checksum_thread.join();
     else
-        checksum = t3_download_loader_asset(kLoaderDigestAsset, 4096);
+        checksum = zs_download_loader_asset(kLoaderDigestAsset, 4096);
     if (!checksum.ok) {
         abandon_update_progress();
         std::string message = "加载器更新失败: " + checksum.error;
@@ -1731,7 +1731,7 @@ int main(int argc, char** argv) {
             return kExitOk;
         }
         if (std::strcmp(argument, "--version") == 0) {
-            std::printf("ZSKernel %s (T3 client %s)\n", kVersion, kT3ClientVersion);
+            std::printf("ZSKernel %s (T3 client %s)\n", kVersion, kZsClientVersion);
             return kExitOk;
         }
         if (std::strcmp(argument, "-q") == 0) {
@@ -1810,13 +1810,13 @@ int main(int argc, char** argv) {
     if (!g_quiet)
         std::printf("%s[-] 正在向服务器验证驱动版本请稍后...%s\n",
                     kMagenta, kReset);
-    const T3Content t3_content = t3_fetch_content();
-    if (t3_content.version_ok && valid_version(t3_content.latest_version) &&
-        compare_version(kT3ClientVersion, t3_content.latest_version) > 0) {
-        return update_loader(t3_content.latest_version) ? kExitOk
+    const ZsContent zs_content = zs_fetch_content();
+    if (zs_content.version_ok && valid_version(zs_content.latest_version) &&
+        compare_version(kZsClientVersion, zs_content.latest_version) > 0) {
+        return update_loader(zs_content.latest_version) ? kExitOk
                                                         : kExitFailure;
     }
-    if (!check_version(t3_content))
+    if (!check_version(zs_content))
         return kExitFailure;
 
     std::printf("\n%s[-] 你的当前内核版本是：%s%s\n\n", kTeal, kReset,

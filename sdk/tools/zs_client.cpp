@@ -7,7 +7,7 @@
  * "t=<encrypted t>&<APPKEY>", then encrypted like any other value.
  * Responses are Base64 encoded and decrypted with the public exponent.
  */
-#include "t3_client.h"
+#include "zs_client.h"
 
 #if !defined(ZSKERNEL_HTTPS)
 #error "mbedTLS support (ZSKERNEL_HTTPS) is required for the verification client"
@@ -244,7 +244,7 @@ static bool https_post(const char* host, const std::string& path,
 
     bool ok_result = false;
     bool handshake_done = false;
-    const unsigned char personal[] = "zskernel-t3";
+    const unsigned char personal[] = "zskernel-zs";
 
     if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
                               personal, sizeof(personal) - 1) != 0)
@@ -521,7 +521,7 @@ class ChunkedDecoder {
  * cleanly according to HTTP framing. TLS verification is always mandatory. */
 static bool https_get_once(const char* host, const std::string& path,
                            size_t max_bytes, int timeout_ms,
-                           HttpResult* result, T3DownloadProgress progress,
+                           HttpResult* result, ZsDownloadProgress progress,
                            void* progress_context) {
     mbedtls_net_context server;
     mbedtls_ssl_context ssl;
@@ -538,7 +538,7 @@ static bool https_get_once(const char* host, const std::string& path,
 
     bool ok_result = false;
     bool handshake_done = false;
-    const unsigned char personal[] = "zskernel-t3";
+    const unsigned char personal[] = "zskernel-zs";
     const long long overall_deadline = monotonic_ms() + timeout_ms;
 
     if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
@@ -1163,12 +1163,12 @@ struct JsonParser {
     }
 };
 
-struct T3Reply {
+struct ZsReply {
     int code = 0;
     std::string msg;
 };
 
-static bool parse_reply(const std::string& text, T3Reply* reply) {
+static bool parse_reply(const std::string& text, ZsReply* reply) {
     JsonParser parser{text.data(), text.data() + text.size()};
     parser.whitespace();
     if (parser.pos >= parser.end || *parser.pos != '{')
@@ -1225,7 +1225,7 @@ static bool parse_reply(const std::string& text, T3Reply* reply) {
     return have_code && have_msg && parser.pos == parser.end;
 }
 
-static bool t3_request(const char* code, int* preferred_server,
+static bool zs_request(const char* code, int* preferred_server,
                        std::string* value, std::string* error) {
     mbedtls_pk_context pk;
     mbedtls_entropy_context entropy;
@@ -1240,7 +1240,7 @@ static bool t3_request(const char* code, int* preferred_server,
             std::strlen(kPublicKeyPem) + 1) != 0)
         goto out;
     {
-        const unsigned char personal[] = "zskernel-t3-encrypt";
+        const unsigned char personal[] = "zskernel-zs-encrypt";
         if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
                                   personal, sizeof(personal) - 1) != 0)
             goto out;
@@ -1282,7 +1282,7 @@ static bool t3_request(const char* code, int* preferred_server,
             std::string decoded;
             if (!rsa_decrypt_base64(&pk, response, &decoded))
                 continue;
-            T3Reply reply;
+            ZsReply reply;
             if (!parse_reply(decoded, &reply))
                 continue;
             if (reply.code != 200) {
@@ -1307,25 +1307,25 @@ out:
 
 }  // namespace
 
-T3Content t3_fetch_content() {
-    T3Content content;
+ZsContent zs_fetch_content() {
+    ZsContent content;
     int preferred_server = 0;
-    content.version_ok = t3_request(kVersionCode, &preferred_server,
+    content.version_ok = zs_request(kVersionCode, &preferred_server,
                                     &content.latest_version,
                                     &content.version_error);
     /* Do not make a failing check wait through a second full pool scan. */
     if (!content.version_ok)
         return content;
-    content.notice_ok = t3_request(kNoticeCode, &preferred_server,
+    content.notice_ok = zs_request(kNoticeCode, &preferred_server,
                                    &content.notice, &content.notice_error);
     return content;
 }
 
-T3Download t3_download_loader_asset(const std::string& asset_name,
+ZsDownload zs_download_loader_asset(const std::string& asset_name,
                                     size_t max_bytes,
-                                    T3DownloadProgress progress,
+                                    ZsDownloadProgress progress,
                                     void* progress_context) {
-    T3Download download;
+    ZsDownload download;
     if (asset_name.empty() || asset_name.size() > 64 || max_bytes == 0 ||
         max_bytes > 16u * 1024u * 1024u) {
         download.error = "无效的更新请求";
