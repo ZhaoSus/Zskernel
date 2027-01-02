@@ -23,22 +23,22 @@ byte-identical compatibility copy of the `-x` loader.
 
 ## Loader updates
 
-The native loader checks the T3 announcement and latest version on its normal
-load path. Without a newer version, its original banner, menu and load flow are
-unchanged. When a newer version exists, it adds only an update notice, one live
-percentage progress bar and a completion prompt asking to restart the loader,
-then exits successfully; it does not load a module or re-exec itself. The
-maintenance modes `--help`, `--version`, `--list` and `--unload` return before
-this update check.
+The native loader checks the verification announcement and latest version on
+its normal load path. Without a newer version, its original banner, menu and
+load flow are unchanged. When a newer version exists, it adds only an update
+notice, one live percentage progress bar and a completion prompt asking to
+restart the loader, then exits successfully; it does not load a module or
+re-exec itself. The maintenance modes `--help`, `--version`, `--list` and
+`--unload` return before this update check.
 
 The updater displays three English lines: a new-version notice, a live
 percentage progress bar, and a completion prompt to restart the loader. It
 fetches the checksum concurrently with the fixed `ZSDriverLoader-x.sh` asset,
 downloads over certificate-verified HTTPS, checks SHA-256, ELF and `--version`,
 then atomically replaces the running file. No versioned copy is kept; `-q` stays
-silent while updating. The product, T3 client, SDK/CMake and embedded-module
-versions must rise together with both T3 console version fields; the current
-version is `4.5`.
+silent while updating. The product, client, SDK/CMake and embedded-module
+versions must rise together with both version fields in the update console; the
+current version is `4.5`.
 
 ## Observer lifetimes
 

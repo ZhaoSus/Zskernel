@@ -498,9 +498,9 @@ static bool decode_and_verify(const embedded_module& module,
     return decode_module(module, raw) && verify_module(module, raw);
 }
 
-/* ---- T3 announcement and version check ---- */
+/* ---- verification announcement and version check ---- */
 
-/* Keep in sync with the T3 console version and bump on every release. */
+/* Keep in sync with the verification console version and bump on every release. */
 static constexpr const char* kT3ClientVersion = "4.5";
 
 /* Strict "major[.minor[.patch]]" parse: digits only, max 9 digits per part. */
@@ -1694,7 +1694,7 @@ static void usage(std::FILE* stream, const char* program) {
         "  %s --unload            卸载已加载的模块\n"
         "  %s --help              显示本帮助\n"
         "\n"
-        "启动时从T3验证服务获取公告并检查版本。有新版本时下载官方\n"
+        "启动时从验证服务获取公告并检查版本。有新版本时下载官方\n"
         "加载器，验证SHA-256与版本后原位更新并重启继续；更新失败则\n"
         "保留原文件并停止。同一版本或本地版本较新时直接继续。\n"
         "\n"

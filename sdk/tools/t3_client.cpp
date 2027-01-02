@@ -1,5 +1,5 @@
 /*
- * Minimal T3 client for the native loader.
+ * Minimal verification client for the native loader.
  *
  * The console is configured for RSA/PKCS#1 v1.5 request encryption and
  * Base64 transport encoding. Each request value is encrypted independently;
@@ -10,7 +10,7 @@
 #include "t3_client.h"
 
 #if !defined(ZSKERNEL_HTTPS)
-#error "mbedTLS support (ZSKERNEL_HTTPS) is required for the T3 client"
+#error "mbedTLS support (ZSKERNEL_HTTPS) is required for the verification client"
 #endif
 
 #include <mbedtls/ctr_drbg.h>
@@ -516,7 +516,7 @@ class ChunkedDecoder {
     unsigned int crlf_pos_ = 0;
 };
 
-/* GET used by the loader's release updater. Unlike the small T3 API replies,
+/* GET used by the loader's release updater. Unlike the small verification API replies,
  * release assets have a larger cap and a longer deadline, and must finish
  * cleanly according to HTTP framing. TLS verification is always mandatory. */
 static bool https_get_once(const char* host, const std::string& path,
@@ -1294,7 +1294,7 @@ static bool t3_request(const char* code, int* preferred_server,
             ok = true;
             goto out;
         }
-        *error = "无法连接T3验证服务器";
+        *error = "无法连接验证服务器";
     }
 
 out:
