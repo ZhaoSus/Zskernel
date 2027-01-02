@@ -28,7 +28,7 @@ checksum concurrently with the fixed `ZSDriverLoader-x.sh` asset, verifies HTTPS
 SHA-256, ELF and `--version`, then atomically replaces the running file. No
 versioned copy is kept; `-q` stays silent while updating. The product, T3 client,
 SDK/CMake and embedded-module versions must rise together with both T3 console
-version fields; the current version is `4.4`.
+version fields; the current version is `4.5`.
 
 ## Observer lifetimes
 
@@ -114,9 +114,12 @@ Preparation returns an error while a driver client, process-memory session, lega
 
 The optional `DFM_CAP_FILE_OBSERVER` capability supplies invocation-scoped observer
 FDs. Their query ioctl returns file metadata and native `SEEK_DATA`/`SEEK_HOLE`
-results, with separate transport errors and guest errno. Pinned target file
-references provide opaque identities shared by duplicated FDs. Observers hold
-their parent driver client until release, so unload cannot overtake a query.
+results, with separate transport errors and guest errno. Queries borrow target file
+references for one invocation; observer sessions retain only address-derived
+identity tokens, not open file references. Tokens are local to the session and
+preserve aliases of files live during it; reuse of a released file address
+within the session is not distinguished. Observers hold their parent driver
+client until release, so unload cannot overtake a query.
 
 Supported file-operation profiles follow `kernel_draw/io/kd_file.c`. F2FS sparse
 queries use a verified independent `O_PATH` cursor, preserving the target open

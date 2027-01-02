@@ -16,6 +16,7 @@
 #include <linux/socket.h>
 #include <linux/mutex.h>
 #include <linux/atomic.h>
+#include <linux/spinlock.h>
 #include <linux/capability.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -26,6 +27,8 @@
 #include <linux/string.h>
 #include <linux/path.h>
 #include <linux/dcache.h>
+#include <linux/fs.h>
+#include <linux/magic.h>
 #include <asm/ptrace.h>
 
 #include "dfm_gyro.h"
@@ -101,45 +104,99 @@ static u32 dfm_gyro_samples[8][3];
 static u32 dfm_gyro_sample_count;
 
 /*
+ * Both the syscall return path and the direct-ring scanner inject the same
+ * aim point, but they run at different times.  Anti-cheat pairs sensor
+ * events by timestamp (+0x10) and compares the two views, so an event must
+ * carry one stable x/y pair in both.  The first path to see a timestamp
+ * chooses the bits; the other path reuses them even if SET has since moved
+ * the aim point.  The table covers more than the direct ring can hold.
+ */
+#define DFM_GYRO_TRACK_MAX 2048u
+struct dfm_gyro_tracked_value {
+	u64 timestamp;
+	u32 x_bits;
+	u32 y_bits;
+};
+static struct dfm_gyro_tracked_value
+	dfm_gyro_tracked[DFM_GYRO_TRACK_MAX];
+static unsigned int dfm_gyro_track_count;
+static unsigned int dfm_gyro_track_next;
+static DEFINE_SPINLOCK(dfm_gyro_track_lock);
+
+static void dfm_gyro_resolve_value(u64 timestamp, u32 *x, u32 *y)
+{
+	unsigned int i, idx;
+	u32 x_cur, y_cur;
+
+	spin_lock(&dfm_gyro_track_lock);
+	for (i = 0; i < dfm_gyro_track_count; i++) {
+		idx = (dfm_gyro_track_next + DFM_GYRO_TRACK_MAX - 1 - i) %
+		      DFM_GYRO_TRACK_MAX;
+		if (dfm_gyro_tracked[idx].timestamp == timestamp) {
+			*x = dfm_gyro_tracked[idx].x_bits;
+			*y = dfm_gyro_tracked[idx].y_bits;
+			spin_unlock(&dfm_gyro_track_lock);
+			return;
+		}
+	}
+	x_cur = READ_ONCE(dfm_gyro_x_bits);
+	y_cur = READ_ONCE(dfm_gyro_y_bits);
+	idx = dfm_gyro_track_next;
+	dfm_gyro_tracked[idx].timestamp = timestamp;
+	dfm_gyro_tracked[idx].x_bits = x_cur;
+	dfm_gyro_tracked[idx].y_bits = y_cur;
+	dfm_gyro_track_next = (idx + 1) % DFM_GYRO_TRACK_MAX;
+	if (dfm_gyro_track_count < DFM_GYRO_TRACK_MAX)
+		dfm_gyro_track_count++;
+	*x = x_cur;
+	*y = y_cur;
+	spin_unlock(&dfm_gyro_track_lock);
+}
+
+/*
  * Delta Force and several Tencent FPS builds use SensorDirectChannel: the HAL
- * writes sensors_event_t records straight into an ashmem mapping of the game
+ * writes sensors_event_t records straight into a shared mapping of the game
  * process, bypassing read/recvmsg.  The kretprobe path above cannot see that
- * traffic.  Direct mode finds the ashmem queue and rewrites +0x18/+0x1c in
- * every gyroscope record.  It only starts when the private D48 ioctl enables
- * it, so module load is unaffected.
+ * traffic.  Direct mode locates the queue in the target's pinned address space
+ * and rewrites +0x18/+0x1c in every gyroscope record.  It runs alongside the
+ * kretprobe path: anti-cheat compares the syscall-visible samples with the
+ * shared ring, so both views must carry the same x/y values.  The scanner is
+ * started only by the private D48 ioctl; module load is unaffected.
  */
 #define DFM_GYRO_DIRECT_MAX_RANGES	32
+#define DFM_GYRO_DIRECT_MAX_TRACKED	8
 #define DFM_GYRO_DIRECT_MAX_BYTES	(256u * 1024u)
 #define DFM_GYRO_DIRECT_INTERVAL_MS	8
-/* Give the normal read/recvmsg path one short window to prove itself.  Only
- * when it produces no rewrite at all do we start the 8ms shared-memory scan. */
-#define DFM_GYRO_FALLBACK_GRACE_MS	500u
+#define DFM_GYRO_DIRECT_IDLE_MS		24
+#define DFM_GYRO_DIRECT_DISCOVER_MS	100
+#define DFM_GYRO_DIRECT_RESCAN_MS	1000
+#define DFM_GYRO_DIRECT_DROP_FAILS	16
 #define DFM_GYRO_FALLBACK_RETRY_MS	2000u
 
 struct dfm_gyro_direct_range {
 	unsigned long start;
 	unsigned long len;
-	bool writable;
+	unsigned long base_off;
+	u64 last_ts;
+	unsigned int fail_streak;
 };
 
 static struct task_struct *dfm_gyro_direct_task;
 /* Keep the selected address space alive even after the task execs or exits.
  * All direct reads/writes use this pinned mm, never a numeric pid lookup. */
 static struct mm_struct *dfm_gyro_direct_mm;
-static unsigned long dfm_gyro_direct_base;
-static unsigned long dfm_gyro_direct_base_off;
-static bool dfm_gyro_direct_base_known;
-static unsigned long dfm_gyro_direct_len;
 static void *dfm_gyro_direct_buf;
 static bool dfm_gyro_direct_active;
 static struct delayed_work dfm_gyro_direct_work;
 static atomic64_t dfm_gyro_direct_writes = ATOMIC64_INIT(0);
 static atomic64_t dfm_gyro_direct_events = ATOMIC64_INIT(0);
-static unsigned int dfm_gyro_direct_fail_streak;
-static unsigned int dfm_gyro_direct_idle_scans;
-static u64 dfm_gyro_direct_last_ts;
-static atomic64_t dfm_gyro_primary_mark = ATOMIC64_INIT(0);
-static atomic64_t dfm_gyro_direct_mark = ATOMIC64_INIT(0);
+/* A game can map the same ring more than once (read-only consumer view and
+ * writable HAL view) and can create the channel after SET.  Track every
+ * candidate that already decodes as gyroscope records; max eight mappings. */
+static struct dfm_gyro_direct_range
+	dfm_gyro_direct_ranges[DFM_GYRO_DIRECT_MAX_TRACKED];
+static unsigned int dfm_gyro_direct_nr_ranges;
+static unsigned long dfm_gyro_direct_next_enum;
 static struct delayed_work dfm_gyro_fallback_work;
 
 static void dfm_gyro_direct_work_fn(struct work_struct *work);
@@ -175,16 +232,25 @@ static bool dfm_gyro_probe_live[ARRAY_SIZE(dfm_gyro_candidates)];
 
 static bool dfm_gyro_direct_path(struct vm_area_struct *vma)
 {
+	const struct dentry *dentry;
+	const struct inode *inode;
 	const char *name;
 	const char *parent = NULL;
 
-	if (!vma->vm_file || !vma->vm_file->f_path.dentry)
+	if (!vma->vm_file)
 		return false;
-	name = vma->vm_file->f_path.dentry->d_name.name;
-	if (!name)
+	/* ASharedMemory_create()/ashmem/memfd queues live in tmpfs.  The
+	 * mapping name is chosen by the app (MRPCS uses "MrpcsSensorDirect"),
+	 * so do not depend on it containing "ashmem" or "memfd". */
+	inode = file_inode(vma->vm_file);
+	if (inode && inode->i_sb && inode->i_sb->s_magic == TMPFS_MAGIC)
+		return true;
+	dentry = vma->vm_file->f_path.dentry;
+	if (!dentry || !dentry->d_name.name)
 		return false;
-	if (vma->vm_file->f_path.dentry->d_parent)
-		parent = vma->vm_file->f_path.dentry->d_parent->d_name.name;
+	name = dentry->d_name.name;
+	if (dentry->d_parent)
+		parent = dentry->d_parent->d_name.name;
 	if (strstr(name, "ashmem") || strstr(name, "memfd") ||
 	    strstr(name, "dmabuf") || strstr(name, "gralloc") ||
 	    strstr(name, "dma_heap") || strstr(name, "AHardwareBuffer"))
@@ -229,276 +295,289 @@ static bool dfm_gyro_event_at(const void *buf, unsigned long len,
 	return true;
 }
 
-static bool dfm_gyro_range_has_event(struct mm_struct *mm,
-				     unsigned long start, unsigned long len,
-				     unsigned long *base_off)
+static int dfm_gyro_range_read(struct mm_struct *mm, unsigned long start,
+			       unsigned long len, void *buf)
 {
-	void *buf;
-	unsigned long off;
-	long n;
-	bool found = false;
-
-	buf = kvmalloc(len, GFP_KERNEL);
-	if (!buf)
-		return false;
 	/*
-	 * AHardwareBuffer/dma-buf queues are VM_PFNMAP; GUP and the ordinary
+	 * AHardwareBuffer/dma-buf mappings are VM_PFNMAP; GUP and the ordinary
 	 * resident walker cannot copy them.  Probe the pinned mm directly via
 	 * its NC alias, never via access_process_vm(task) which would follow a
 	 * concurrent execve into a different address space.
 	 */
 	if (mem_read_mm(mm, start, buf, len) == 0)
-		n = (long)len;
-	else if (mem_read_gyro_mm(mm, start, buf, len) == 0)
-		n = (long)len;
-	else
-		n = -EFAULT;
-	if (n >= (int)(2 * DFM_GYRO_EVENT_SIZE)) {
-		/* Vendor HALs do not all set sensors_event_t.version and the
-		 * direct queue may start at a non-zero mapping offset.  Locate
-		 * two consecutive valid records instead of trusting version. */
-		for (off = 0; off + 2 * DFM_GYRO_EVENT_SIZE <= (unsigned long)n;
-		     off += 4) {
-			u64 t1, t2;
-
-			if (!dfm_gyro_event_at(buf, (unsigned long)n, off, &t1))
-				continue;
-			if (!dfm_gyro_event_at(buf, (unsigned long)n,
-					       off + DFM_GYRO_EVENT_SIZE, &t2))
-				continue;
-			if (t2 < t1)
-				continue;
-			*base_off = off;
-			found = true;
-			break;
-		}
-	}
-	kvfree(buf);
-	return found;
+		return 0;
+	if (mem_read_gyro_mm(mm, start, buf, len) == 0)
+		return 0;
+	return -EFAULT;
 }
 
-/* Find one ashmem/memfd mapping in the target that is large enough to hold a
- * sensor event queue.  Prefer a mapping that already contains a gyro event. */
-static int dfm_gyro_direct_find_range(struct mm_struct *mm,
-				      unsigned long *start,
-				      unsigned long *len,
-				      unsigned long *base_off,
-				      bool *base_known)
+static bool dfm_gyro_find_event_pair(const void *buf, unsigned long len,
+				     unsigned long *base_off)
 {
-	struct dfm_gyro_direct_range ranges[DFM_GYRO_DIRECT_MAX_RANGES];
+	unsigned long off;
+
+	if (len < 2 * DFM_GYRO_EVENT_SIZE)
+		return false;
+	/* Vendor HALs do not all set sensors_event_t.version and the direct
+	 * queue may start at a non-zero mapping offset.  Locate two consecutive
+	 * valid records instead of trusting version. */
+	for (off = 0; off + 2 * DFM_GYRO_EVENT_SIZE <= len; off += 4) {
+		u64 t1, t2;
+
+		if (!dfm_gyro_event_at(buf, len, off, &t1))
+			continue;
+		if (!dfm_gyro_event_at(buf, len, off + DFM_GYRO_EVENT_SIZE,
+				       &t2))
+			continue;
+		if (t2 < t1)
+			continue;
+		*base_off = off;
+		return true;
+	}
+	return false;
+}
+
+/* Newest record already present when a mapping is first discovered.  Events
+ * published before injection started must keep their original values; only
+ * this record and later ones are rewritten. */
+static u64 dfm_gyro_latest_timestamp(const void *buf, unsigned long len,
+				     unsigned long base_off)
+{
+	u64 latest = 0, ts;
+	unsigned long off;
+	unsigned int pass;
+
+	for (pass = 0; pass < 2; pass++) {
+		unsigned long from = pass ? base_off % DFM_GYRO_EVENT_SIZE :
+					    base_off;
+		unsigned long to = pass ? base_off : len;
+
+		if (pass && !base_off)
+			break;
+		for (off = from; off + DFM_GYRO_EVENT_SIZE <= to;
+		     off += DFM_GYRO_EVENT_SIZE) {
+			if (dfm_gyro_event_at(buf, len, off, &ts) && ts > latest)
+				latest = ts;
+		}
+	}
+	return latest;
+}
+
+static bool dfm_gyro_range_tracked(unsigned long start)
+{
+	unsigned int i;
+
+	for (i = 0; i < dfm_gyro_direct_nr_ranges; i++)
+		if (dfm_gyro_direct_ranges[i].start == start)
+			return true;
+	return false;
+}
+
+/* Enumerate shared sensor candidates in the target and add every mapping that
+ * already contains consecutive gyroscope records.  The MM is pinned, so this
+ * never follows a recycled pid.  buf is the worker's reusable scan buffer. */
+static void dfm_gyro_direct_collect_ranges(struct mm_struct *mm, void *buf)
+{
+	struct dfm_gyro_direct_range candidates[DFM_GYRO_DIRECT_MAX_RANGES];
 	struct vm_area_struct *vma;
 	unsigned int nr = 0;
 	unsigned int i;
 	unsigned long bytes;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-	struct vma_iterator vmi;
+	VMA_ITERATOR(vmi, mm, 0);
 #endif
 
+	if (!buf)
+		return;
 	mmap_read_lock(mm);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-	vma_iter_init(&vmi, mm, 0);
 	for_each_vma(vmi, vma) {
-		if (nr >= ARRAY_SIZE(ranges))
+		if (nr >= ARRAY_SIZE(candidates))
 			break;
 #else
-	for (vma = mm->mmap; vma && nr < ARRAY_SIZE(ranges); vma = vma->vm_next) {
+	for (vma = mm->mmap; vma && nr < ARRAY_SIZE(candidates);
+	     vma = vma->vm_next) {
 #endif
-		/* The app may map the direct report read-only; HAL owns the
-		 * writable side.  Include read-only shared mappings and use
-		 * FOLL_FORCE for the rewrite. */
-		if (!(vma->vm_flags & VM_SHARED) || !(vma->vm_flags & VM_READ) ||
-		    (vma->vm_flags & VM_EXEC))
+		if (dfm_gyro_direct_nr_ranges >= DFM_GYRO_DIRECT_MAX_TRACKED)
+			break;
+		/* The app maps the direct report read-only while the HAL owns
+		 * the writable side.  A read-only MAP_SHARED VMA may only keep
+		 * VM_MAYSHARE, so accept either flag. */
+		if (!(vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) ||
+		    !(vma->vm_flags & VM_READ) || (vma->vm_flags & VM_EXEC))
 			continue;
 		if (!dfm_gyro_direct_path(vma))
 			continue;
 		bytes = vma->vm_end - vma->vm_start;
-		if (bytes < DFM_GYRO_EVENT_SIZE)
+		if (bytes < 2 * DFM_GYRO_EVENT_SIZE)
 			continue;
 		if (bytes > DFM_GYRO_DIRECT_MAX_BYTES)
-			bytes = DFM_GYRO_DIRECT_MAX_BYTES -
-				(DFM_GYRO_DIRECT_MAX_BYTES % DFM_GYRO_EVENT_SIZE);
-		ranges[nr].start = vma->vm_start;
-		ranges[nr].len = bytes;
-		ranges[nr].writable = !!(vma->vm_flags & VM_WRITE);
+			bytes = DFM_GYRO_DIRECT_MAX_BYTES;
+		candidates[nr].start = vma->vm_start;
+		candidates[nr].len = bytes;
 		nr++;
 	}
 	mmap_read_unlock(mm);
 
 	for (i = 0; i < nr; i++) {
-		/* Prefer a writable mapping of the same queue if the app keeps
-		 * both a read-only consumer view and a writable view. */
-		if (!ranges[i].writable)
-			continue;
-		if (dfm_gyro_range_has_event(mm, ranges[i].start,
-					     ranges[i].len, base_off)) {
-			*start = ranges[i].start;
-			*len = ranges[i].len;
-			*base_known = true;
-			return 0;
-		}
-	}
-	for (i = 0; i < nr; i++) {
-		if (dfm_gyro_range_has_event(mm, ranges[i].start,
-					     ranges[i].len, base_off)) {
-			*start = ranges[i].start;
-			*len = ranges[i].len;
-			*base_known = true;
-			return 0;
-		}
-	}
-	/* Never guess a "likely" queue.  A graphics dma-buf often has the
-	 * same alignment and is much larger than a sensor queue; attaching to
-	 * it gains nothing and risks touching unrelated display memory.  Only
-	 * a mapping whose bytes already decode as two consecutive gyroscope
-	 * records is accepted.  If the game creates the direct channel after
-	 * SET, a later SET retries (throttled below). */
+		unsigned long base_off = 0;
+		struct dfm_gyro_direct_range *slot;
 
-	return -ENOENT;
+		if (dfm_gyro_direct_nr_ranges >= DFM_GYRO_DIRECT_MAX_TRACKED)
+			break;
+		if (dfm_gyro_range_tracked(candidates[i].start))
+			continue;
+		if (dfm_gyro_range_read(mm, candidates[i].start,
+					candidates[i].len, buf) != 0)
+			continue;
+		if (!dfm_gyro_find_event_pair(buf, candidates[i].len,
+					      &base_off))
+			continue;
+		slot = &dfm_gyro_direct_ranges[dfm_gyro_direct_nr_ranges];
+		memset(slot, 0, sizeof(*slot));
+		slot->start = candidates[i].start;
+		slot->len = candidates[i].len;
+		slot->base_off = base_off;
+		slot->last_ts = dfm_gyro_latest_timestamp(buf, candidates[i].len,
+							 base_off);
+		dfm_gyro_direct_nr_ranges++;
+	}
 }
 
-/* Read the target queue, rewrite every gyroscope event's x/y.  Runs from a
+static void dfm_gyro_direct_drop_range(unsigned int idx)
+{
+	unsigned int last = dfm_gyro_direct_nr_ranges - 1;
+
+	if (idx < last)
+		dfm_gyro_direct_ranges[idx] = dfm_gyro_direct_ranges[last];
+	memset(&dfm_gyro_direct_ranges[last], 0,
+	       sizeof(dfm_gyro_direct_ranges[last]));
+	dfm_gyro_direct_nr_ranges = last;
+}
+
+/* Read the target queue and rewrite every gyroscope event's x/y.  Runs from a
  * workqueue; both paths operate only on the mm pinned at SET time. */
 static int dfm_gyro_direct_scan_range(struct mm_struct *mm,
-				      unsigned long start, unsigned long len,
-				      unsigned long base_off,
-				      void *buf, int *events)
+				      struct dfm_gyro_direct_range *slot,
+				      void *buf, bool *new_event)
 {
-	int n;
 	unsigned long off;
-	u64 newest = 0;
+	unsigned int pass;
 
-	/*
-	 * AHardwareBuffer/dma-buf mappings are VM_PFNMAP; GUP cannot copy them.
-	 * Use only fixed-mm paths: ordinary resident copy when it works, then
-	 * the safe page-table NC alias.  Never resolve task->mm here.
-	 */
-	if (mem_read_mm(mm, start, buf, len) == 0) {
-		n = (int)len;
-	} else if (mem_read_gyro_mm(mm, start, buf, len) == 0) {
-		n = (int)len;
-	} else {
+	if (dfm_gyro_range_read(mm, slot->start, slot->len, buf) != 0)
 		return -EOPNOTSUPP;
-	}
+	/*
+	 * Walk the ring in publication order: from the first record located by
+	 * find_event_pair to the end of the mapping, then wrap around through
+	 * the slots before it.  The wrap pass starts at base_off % 104 so it
+	 * keeps the same 104-byte alignment even when the ring begins after a
+	 * small header.  Without it, records written after wrap-around would
+	 * never be rewritten and the direct-channel view would diverge.
+	 */
+	for (pass = 0; pass < 2; pass++) {
+		unsigned long from = pass ? slot->base_off % DFM_GYRO_EVENT_SIZE :
+					    slot->base_off;
+		unsigned long to = pass ? slot->base_off : slot->len;
 
-	for (off = base_off; off + DFM_GYRO_EVENT_SIZE <= (unsigned long)n;
-	     off += DFM_GYRO_EVENT_SIZE) {
-		u64 timestamp, xy;
+		if (pass && !slot->base_off)
+			break;
+		for (off = from; off + DFM_GYRO_EVENT_SIZE <= to;
+		     off += DFM_GYRO_EVENT_SIZE) {
+			u64 timestamp, xy;
+			u32 x_bits, y_bits;
 
-		if (!dfm_gyro_event_at(buf, (unsigned long)n, off, &timestamp))
-			continue;
-		/* The queue is a ring: old events stay in the buffer.  Only
-		 * rewrite events newer than the last one seen, otherwise we
-		 * burn power on stale records and never enter the idle cadence. */
-		if (timestamp <= READ_ONCE(dfm_gyro_direct_last_ts))
-			continue;
-		atomic64_inc(&dfm_gyro_direct_events);
-		(*events)++;
-		xy = ((u64)READ_ONCE(dfm_gyro_y_bits) << 32) |
-		     (u64)READ_ONCE(dfm_gyro_x_bits);
-		if (mem_write_mm(mm, start + off + DFM_GYRO_DATA_OFF,
-				 &xy, sizeof(xy)) == 0) {
-			atomic64_inc(&dfm_gyro_direct_writes);
-			if (timestamp > newest)
-				newest = timestamp;
+			if (!dfm_gyro_event_at(buf, slot->len, off,
+					       &timestamp))
+				continue;
+			/* The queue is a ring: old events stay in the buffer.
+			 * Skip records older than the newest one already handled.
+			 * Rewriting an event whose timestamp equals last_ts is
+			 * intentional: the HAL may still be finishing the x/y
+			 * stores for the record it just published, so the next
+			 * pass must be able to fix it.  resolve_value() returns
+			 * the same bits the syscall path injected for this
+			 * timestamp, so a repeated pass never flips them. */
+			if (timestamp < slot->last_ts)
+				continue;
+			atomic64_inc(&dfm_gyro_direct_events);
+			dfm_gyro_resolve_value(timestamp, &x_bits, &y_bits);
+			xy = ((u64)y_bits << 32) | (u64)x_bits;
+			if (mem_write_mm(mm, slot->start + off +
+					 DFM_GYRO_DATA_OFF,
+					 &xy, sizeof(xy)) == 0) {
+				atomic64_inc(&dfm_gyro_direct_writes);
+				if (timestamp > slot->last_ts) {
+					slot->last_ts = timestamp;
+					*new_event = true;
+				}
+			}
 		}
 	}
-	if (newest > READ_ONCE(dfm_gyro_direct_last_ts))
-		WRITE_ONCE(dfm_gyro_direct_last_ts, newest);
 	return 0;
 }
 
 static void dfm_gyro_direct_work_fn(struct work_struct *work)
 {
-	void *buf = (void *)READ_ONCE(dfm_gyro_direct_buf);
-	int events = 0;
-	bool wrote = false;
+	struct mm_struct *mm = READ_ONCE(dfm_gyro_direct_mm);
+	struct task_struct *task = READ_ONCE(dfm_gyro_direct_task);
+	void *buf = READ_ONCE(dfm_gyro_direct_buf);
+	unsigned int i = 0;
+	bool new_event = false;
 
+	(void)work;
 	if (!READ_ONCE(dfm_gyro_direct_active) ||
 	    !READ_ONCE(dfm_gyro_enabled))
 		return;
-	if (!dfm_gyro_direct_task)
+	if (!task || !mm || !buf)
 		return;
-	/* If the normal syscall path produced a rewrite after this speculative
-	 * fallback was started, the primary path is alive: retire the scanner.
-	 * The watchdog/stop path reclaims its task reference and buffer. */
-	if (atomic64_read(&dfm_gyro_rewritten) !=
-	    atomic64_read(&dfm_gyro_direct_mark)) {
-		WRITE_ONCE(dfm_gyro_direct_active, false);
-		return;
-	}
 	/* Direct accesses use the mm pinned at SET time.  A numeric tgid may be
 	 * recycled after exit, and exec replaces task->mm while retaining the
 	 * tgid; retire instead of following either into another address space. */
-	if (!pid_alive(dfm_gyro_direct_task) ||
-	    (READ_ONCE(dfm_gyro_direct_task->flags) & PF_EXITING) ||
-	    READ_ONCE(dfm_gyro_direct_task->exit_state) ||
-	    !dfm_gyro_direct_mm ||
-	    READ_ONCE(dfm_gyro_direct_task->mm) != dfm_gyro_direct_mm) {
+	if (!dfm_gyro_target_alive(task) || READ_ONCE(task->mm) != mm) {
 		/* Retire only; direct_start()/direct_stop() release the task
 		 * reference and buffer under state_mutex.  Freeing them from
 		 * this worker could race the watchdog calling direct_start(). */
 		WRITE_ONCE(dfm_gyro_direct_active, false);
 		return;
 	}
-	if (buf) {
-		u64 writes_before = (u64)atomic64_read(&dfm_gyro_direct_writes);
-		int ret;
 
-		/* The game may create the direct channel after SET.  Keep looking
-		 * for the real queue base instead of scanning from offset 0 forever.
-		 * Never write before a real event has been located: otherwise a
-		 * random 0x68-byte window in an unrelated shared graphics mapping
-		 * could satisfy the loose record check and be corrupted. */
-		if (!READ_ONCE(dfm_gyro_direct_base_known)) {
-			unsigned long detected = 0;
+	/* Discover late-created channels immediately; while ranges are known,
+	 * periodically look for additional mappings of the queue. */
+	if (dfm_gyro_direct_nr_ranges == 0 ||
+	    time_after_eq(jiffies, dfm_gyro_direct_next_enum)) {
+		dfm_gyro_direct_collect_ranges(mm, buf);
+		dfm_gyro_direct_next_enum = jiffies +
+			msecs_to_jiffies(dfm_gyro_direct_nr_ranges ?
+					 DFM_GYRO_DIRECT_RESCAN_MS :
+					 DFM_GYRO_DIRECT_DISCOVER_MS);
+	}
 
-			if (dfm_gyro_range_has_event(dfm_gyro_direct_mm,
-						     dfm_gyro_direct_base,
-						     dfm_gyro_direct_len,
-						     &detected)) {
-				WRITE_ONCE(dfm_gyro_direct_base_off, detected);
-				WRITE_ONCE(dfm_gyro_direct_base_known, true);
-				WRITE_ONCE(dfm_gyro_direct_last_ts, 0);
-				dfm_gyro_direct_fail_streak = 0;
-				dfm_gyro_direct_idle_scans = 0;
-			} else {
-				if (++dfm_gyro_direct_idle_scans >= 128) {
-					WRITE_ONCE(dfm_gyro_direct_active, false);
-					return;
-				}
-				if (READ_ONCE(dfm_gyro_direct_active))
-					schedule_delayed_work(&dfm_gyro_direct_work,
-							      msecs_to_jiffies(100));
-				return;
-			}
-		}
-		ret = dfm_gyro_direct_scan_range(dfm_gyro_direct_mm,
-						 dfm_gyro_direct_base,
-						 dfm_gyro_direct_len,
-						 dfm_gyro_direct_base_off,
-						 buf, &events);
-		wrote = atomic64_read(&dfm_gyro_direct_writes) != (s64)writes_before;
+	while (i < dfm_gyro_direct_nr_ranges) {
+		struct dfm_gyro_direct_range *slot =
+			&dfm_gyro_direct_ranges[i];
+		int ret = dfm_gyro_direct_scan_range(mm, slot, buf, &new_event);
+
 		if (ret) {
-			if (++dfm_gyro_direct_fail_streak >= 64) {
-				WRITE_ONCE(dfm_gyro_direct_active, false);
-				return;
+			if (++slot->fail_streak >= DFM_GYRO_DIRECT_DROP_FAILS) {
+				/* Mapping vanished or became unreadable: forget it
+				 * and rediscover as soon as possible. */
+				dfm_gyro_direct_drop_range(i);
+				dfm_gyro_direct_next_enum = jiffies;
+				continue;
 			}
 		} else {
-			dfm_gyro_direct_fail_streak = 0;
-			if (wrote)
-				dfm_gyro_direct_idle_scans = 0;
-			else if (++dfm_gyro_direct_idle_scans >= 128) {
-				/* Candidate mapping was unrelated; retire and let the
-				 * watchdog/stop path reclaim the resources. */
-				WRITE_ONCE(dfm_gyro_direct_active, false);
-				return;
-			}
+			slot->fail_streak = 0;
 		}
+		i++;
 	}
-	if (READ_ONCE(dfm_gyro_direct_active))
+	if (READ_ONCE(dfm_gyro_direct_active) &&
+	    READ_ONCE(dfm_gyro_enabled))
 		schedule_delayed_work(&dfm_gyro_direct_work,
-				      msecs_to_jiffies(wrote ?
-					DFM_GYRO_DIRECT_INTERVAL_MS : 100));
+				      msecs_to_jiffies(new_event ?
+					DFM_GYRO_DIRECT_INTERVAL_MS :
+					(dfm_gyro_direct_nr_ranges ?
+					 DFM_GYRO_DIRECT_IDLE_MS :
+					 DFM_GYRO_DIRECT_DISCOVER_MS)));
 }
 
 static void dfm_gyro_direct_release_resources(void)
@@ -515,13 +594,9 @@ static void dfm_gyro_direct_release_resources(void)
 		kvfree(dfm_gyro_direct_buf);
 		dfm_gyro_direct_buf = NULL;
 	}
-	dfm_gyro_direct_base = 0;
-	dfm_gyro_direct_base_off = 0;
-	dfm_gyro_direct_base_known = false;
-	dfm_gyro_direct_len = 0;
-	dfm_gyro_direct_fail_streak = 0;
-	dfm_gyro_direct_idle_scans = 0;
-	dfm_gyro_direct_last_ts = 0;
+	dfm_gyro_direct_nr_ranges = 0;
+	memset(dfm_gyro_direct_ranges, 0, sizeof(dfm_gyro_direct_ranges));
+	dfm_gyro_direct_next_enum = 0;
 }
 
 static void dfm_gyro_direct_stop(void)
@@ -535,19 +610,17 @@ static int dfm_gyro_direct_start(struct task_struct *target)
 {
 	struct task_struct *task;
 	struct mm_struct *mm;
-	unsigned long start = 0, len = 0, base_off = 0;
-	bool base_known = false;
 	void *buf;
-	int ret;
 
 	if (READ_ONCE(dfm_gyro_direct_active))
 		return 0;
-	/* A previous worker may have stopped itself after repeated failures;
-	 * its task/buffer are still owned here until the next start/stop. */
-	if (dfm_gyro_direct_task || dfm_gyro_direct_buf)
+	/* A previous worker may have retired after target exit/exec; its
+	 * task/mm/buffer are still owned here until the next start or stop. */
+	if (dfm_gyro_direct_task || dfm_gyro_direct_mm ||
+	    dfm_gyro_direct_buf)
 		dfm_gyro_direct_stop();
 
-	if (!target)
+	if (!target || !dfm_gyro_target_alive(target))
 		return -ESRCH;
 	task = target;
 	get_task_struct(task);
@@ -556,16 +629,7 @@ static int dfm_gyro_direct_start(struct task_struct *target)
 		put_task_struct(task);
 		return -ESRCH;
 	}
-
-	ret = dfm_gyro_direct_find_range(mm, &start, &len, &base_off,
-					 &base_known);
-	if (ret) {
-		mmput(mm);
-		put_task_struct(task);
-		return ret;
-	}
-
-	buf = kvmalloc(len, GFP_KERNEL);
+	buf = kvmalloc(DFM_GYRO_DIRECT_MAX_BYTES, GFP_KERNEL);
 	if (!buf) {
 		mmput(mm);
 		put_task_struct(task);
@@ -574,31 +638,26 @@ static int dfm_gyro_direct_start(struct task_struct *target)
 
 	dfm_gyro_direct_task = task;
 	dfm_gyro_direct_mm = mm;
-	dfm_gyro_direct_base = start;
-	dfm_gyro_direct_base_off = base_off;
-	dfm_gyro_direct_base_known = base_known;
-	dfm_gyro_direct_len = len;
 	dfm_gyro_direct_buf = buf;
-	dfm_gyro_direct_fail_streak = 0;
-	dfm_gyro_direct_idle_scans = 0;
-	dfm_gyro_direct_last_ts = 0;
-	atomic64_set(&dfm_gyro_direct_mark, atomic64_read(&dfm_gyro_rewritten));
+	dfm_gyro_direct_nr_ranges = 0;
+	memset(dfm_gyro_direct_ranges, 0, sizeof(dfm_gyro_direct_ranges));
+	dfm_gyro_direct_next_enum = jiffies;
 	WRITE_ONCE(dfm_gyro_direct_active, true);
-	schedule_delayed_work(&dfm_gyro_direct_work,
-			      msecs_to_jiffies(DFM_GYRO_DIRECT_INTERVAL_MS));
+	/* Start immediately even if the app has not created the direct channel
+	 * yet; the worker discovers the ring once it publishes records. */
+	schedule_delayed_work(&dfm_gyro_direct_work, msecs_to_jiffies(1));
 	return 0;
 }
 
 /*
- * Delayed, low-frequency watchdog for the shared-memory fallback.
+ * Watchdog for the shared-memory scanner.
  *
- * Primary path: kretprobe on the sensor read/recvmsg syscalls.  The watchdog
- * stays queued every 2s while enabled and instead of scanning, just refreshes
- * its mark when primary rewrites advance (no scanner is started).  If primary
- * produces nothing during the grace window, or later goes silent again, the
- * old SensorDirectChannel scanner is started.  A later primary rewrite makes
- * dfm_gyro_direct_work_fn() retire the scanner immediately; this watchdog
- * reclaims its resources and stays armed in case primary goes silent again.
+ * The kretprobe and SensorDirectChannel paths stay active together for the
+ * whole session: anti-cheat compares samples returned by the sensor syscall
+ * with the records in the direct ring, so pausing the scanner while the
+ * primary path rewrites would expose mismatched x/y values.  This callback
+ * only restarts a scanner that retired after target death/exec or after its
+ * ranges vanished; a healthy scanner keeps rescheduling itself.
  *
  * We must never take state_mutex with a plain lock here: disable/remove
  * holds it while cancel_delayed_work_sync() waits for this callback.  Losing
@@ -606,14 +665,8 @@ static int dfm_gyro_direct_start(struct task_struct *target)
  */
 static void dfm_gyro_fallback_work_fn(struct work_struct *work)
 {
-	s64 now;
-
 	(void)work;
 	if (!mutex_trylock(&state_mutex)) {
-		/* QUERY / same-target SET only hold the lock briefly.  Losing this
-		 * attempt must not stop the watchdog: reschedule and retry.  All
-		 * stop paths use cancel_delayed_work_sync(), which also cancels a
-		 * self-requeue done by this running callback. */
 		if (READ_ONCE(dfm_gyro_enabled))
 			mod_delayed_work(system_wq, &dfm_gyro_fallback_work,
 					 msecs_to_jiffies(100));
@@ -624,26 +677,9 @@ static void dfm_gyro_fallback_work_fn(struct work_struct *work)
 	    !dfm_gyro_target_alive(READ_ONCE(dfm_gyro_target_task)))
 		goto out_unlock;
 
-	now = atomic64_read(&dfm_gyro_rewritten);
-	if (now != atomic64_read(&dfm_gyro_primary_mark)) {
-		/* Primary delivered a rewrite: update the mark and let a direct
-		 * worker that may have been started retire itself.  Keep watching
-		 * though -- one primary rewrite does not guarantee the syscall path
-		 * stays in use (the game may switch to SensorDirectChannel later). */
-		atomic64_set(&dfm_gyro_primary_mark, now);
-		/* The retired scanner leaves its task/buffer for this serialized
-		 * path to reclaim (it never frees them from the worker itself). */
-		if (!READ_ONCE(dfm_gyro_direct_active))
-			dfm_gyro_direct_stop();
-	} else if (!READ_ONCE(dfm_gyro_direct_active)) {
-		/* Also reclaims the task/buffer of a scanner that just retired. */
+	if (!READ_ONCE(dfm_gyro_direct_active))
 		(void)dfm_gyro_direct_start(READ_ONCE(dfm_gyro_target_task));
-	}
 
-	/* Continuous watchdog while the feature is enabled and the target lives.
-	 * It retries direct_start after an idle/failed scanner retired and picks
-	 * the fallback up again if the primary path goes silent after having
-	 * worked once. */
 	if (READ_ONCE(dfm_gyro_enabled) && READ_ONCE(dfm_gyro_registered) &&
 	    dfm_gyro_target_alive(READ_ONCE(dfm_gyro_target_task)))
 		mod_delayed_work(system_wq, &dfm_gyro_fallback_work,
@@ -654,9 +690,11 @@ out_unlock:
 
 static void dfm_gyro_fallback_start_locked(void)
 {
-	atomic64_set(&dfm_gyro_primary_mark, atomic64_read(&dfm_gyro_rewritten));
+	/* Start both channels together.  The watchdog only repairs a scanner
+	 * that has retired. */
+	(void)dfm_gyro_direct_start(READ_ONCE(dfm_gyro_target_task));
 	mod_delayed_work(system_wq, &dfm_gyro_fallback_work,
-			 msecs_to_jiffies(DFM_GYRO_FALLBACK_GRACE_MS));
+			 msecs_to_jiffies(DFM_GYRO_FALLBACK_RETRY_MS));
 }
 
 static void dfm_gyro_fallback_stop_locked(void)
@@ -687,6 +725,36 @@ static int dfm_gyro_read32(struct iovec *iov, unsigned int n,
 				(unsigned long)((char __user *)iov[i].iov_base +
 						(off - base)));
 			if (dfm_gyro_copy_from_user(&val, (u32 __user *)p,
+						    sizeof(val)))
+				return -EFAULT;
+			*out = val;
+			return 0;
+		}
+		base += len;
+	}
+	return -EFAULT;
+}
+
+static int dfm_gyro_read64(struct iovec *iov, unsigned int n,
+			   unsigned long off, u64 *out)
+{
+	unsigned int i;
+	unsigned long base = 0;
+	u64 val;
+
+	for (i = 0; i < n; i++) {
+		unsigned long len = iov[i].iov_len;
+		void __user *p;
+
+		if (len > ULONG_MAX - base)
+			return -EFAULT;
+		/* The timestamp must fit in one segment to be read atomically. */
+		if (len >= sizeof(val) && off >= base &&
+		    off - base <= len - sizeof(val)) {
+			p = (void __user *)untagged_addr(
+				(unsigned long)((char __user *)iov[i].iov_base +
+						(off - base)));
+			if (dfm_gyro_copy_from_user(&val, (u64 __user *)p,
 						    sizeof(val)))
 				return -EFAULT;
 			*out = val;
@@ -758,7 +826,8 @@ static void dfm_gyro_rewrite(struct iovec *iov, unsigned int n,
 
 	for (off = 0; off + DFM_GYRO_EVENT_SIZE <= total;
 	     off += DFM_GYRO_EVENT_SIZE) {
-		u32 type = 0;
+		u32 type = 0, x_bits, y_bits;
+		u64 timestamp;
 		bool found = false;
 
 		/* 只认 HAL ASensorEvent 的 type@+0x08。不要用 +0x04 的
@@ -772,10 +841,15 @@ static void dfm_gyro_rewrite(struct iovec *iov, unsigned int n,
 			continue;
 
 		atomic64_inc(&dfm_gyro_processed);
+		if (!dfm_gyro_read64(iov, n, off + 0x10, &timestamp)) {
+			dfm_gyro_resolve_value(timestamp, &x_bits, &y_bits);
+		} else {
+			x_bits = READ_ONCE(dfm_gyro_x_bits);
+			y_bits = READ_ONCE(dfm_gyro_y_bits);
+		}
 		/* Write x/y as one 64-bit pair so a fault cannot leave x half-updated. */
 		if (dfm_gyro_write64(iov, n, off + DFM_GYRO_DATA_OFF,
-				     ((u64)READ_ONCE(dfm_gyro_y_bits) << 32) |
-				     (u64)READ_ONCE(dfm_gyro_x_bits)))
+				     ((u64)y_bits << 32) | (u64)x_bits))
 			continue;
 		atomic64_inc(&dfm_gyro_rewritten);
 	}
@@ -951,16 +1025,11 @@ int dfm_gyro_init(void)
 	INIT_DELAYED_WORK(&dfm_gyro_direct_work, dfm_gyro_direct_work_fn);
 	INIT_DELAYED_WORK(&dfm_gyro_fallback_work, dfm_gyro_fallback_work_fn);
 	dfm_gyro_direct_task = NULL;
+	dfm_gyro_direct_mm = NULL;
 	dfm_gyro_direct_buf = NULL;
-	dfm_gyro_direct_base = 0;
-	dfm_gyro_direct_base_off = 0;
-	dfm_gyro_direct_base_known = false;
-	dfm_gyro_direct_len = 0;
-	dfm_gyro_direct_fail_streak = 0;
-	dfm_gyro_direct_idle_scans = 0;
-	dfm_gyro_direct_last_ts = 0;
-	atomic64_set(&dfm_gyro_primary_mark, 0);
-	atomic64_set(&dfm_gyro_direct_mark, 0);
+	dfm_gyro_direct_nr_ranges = 0;
+	memset(dfm_gyro_direct_ranges, 0, sizeof(dfm_gyro_direct_ranges));
+	dfm_gyro_direct_next_enum = 0;
 	WRITE_ONCE(dfm_gyro_direct_active, false);
 	atomic64_set(&dfm_gyro_direct_events, 0);
 	atomic64_set(&dfm_gyro_direct_writes, 0);
@@ -1025,6 +1094,12 @@ long dfm_gyro_ioctl(void __user *arg)
 		if (same_target) {
 			WRITE_ONCE(dfm_gyro_x_bits, req.x_bits);
 			WRITE_ONCE(dfm_gyro_y_bits, req.y_bits);
+			/* Repair a scanner that retired (for example after exec
+			 * replaced the pinned mm); a healthy scanner keeps running
+			 * while only the injected x/y values change. */
+			if (!READ_ONCE(dfm_gyro_direct_active))
+				(void)dfm_gyro_direct_start(
+					READ_ONCE(dfm_gyro_target_task));
 			break;
 		}
 		{
@@ -1115,7 +1190,10 @@ long dfm_gyro_ioctl(void __user *arg)
 	memcpy(req.samples, dfm_gyro_samples, sizeof(req.samples));
 	req.direct_events = (u32)atomic64_read(&dfm_gyro_direct_events);
 	req.direct_writes = (u32)atomic64_read(&dfm_gyro_direct_writes);
-	req.direct_addr = (u64)dfm_gyro_direct_base;
+	/* Best-effort diagnostic only: the worker owns the range table and
+	 * may add or drop entries while QUERY runs. */
+	req.direct_addr = READ_ONCE(dfm_gyro_direct_nr_ranges) ?
+			  (u64)READ_ONCE(dfm_gyro_direct_ranges[0].start) : 0;
 	mutex_unlock(&state_mutex);
 
 	if (ret)

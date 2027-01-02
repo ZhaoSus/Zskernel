@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/fs.h>
+#include <linux/magic.h>
 #include <linux/dcache.h>
 #include <linux/string.h>
 #include <linux/pid.h>
@@ -1164,16 +1165,25 @@ static inline unsigned long dcache_min_line(void)
 static bool mem_gyro_read_vma(const struct vm_area_struct *vma)
 {
 	const struct dentry *dentry;
+	const struct inode *inode;
 	const char *name;
 	const char *parent = NULL;
 
 	if (!vma->vm_file)
 		return false;
-	dentry = vma->vm_file->f_path.dentry;
-	if (!dentry || !dentry->d_name.name)
-		return false;
 	if (!(vma->vm_flags & VM_READ) || (vma->vm_flags & VM_EXEC) ||
 	    !(vma->vm_flags & (VM_SHARED | VM_MAYSHARE)))
+		return false;
+	/* SensorDirectChannel queues live in a named shared mapping.  The name
+	 * is chosen by the app (for example "MrpcsSensorDirect") and is not
+	 * required to contain ashmem/memfd, so accept any tmpfs-backed shared
+	 * file instead.  The later PFN checks and the gyro-only event match
+	 * still restrict what is read. */
+	inode = file_inode(vma->vm_file);
+	if (inode && inode->i_sb && inode->i_sb->s_magic == TMPFS_MAGIC)
+		return true;
+	dentry = vma->vm_file->f_path.dentry;
+	if (!dentry || !dentry->d_name.name)
 		return false;
 	name = dentry->d_name.name;
 	if (dentry->d_parent)
@@ -1347,16 +1357,25 @@ long mem_read_gyro_mm(struct mm_struct *mm, uint64_t addr, void *buf,
 static bool mem_gyro_write_vma(const struct vm_area_struct *vma)
 {
 	const struct dentry *dentry;
+	const struct inode *inode;
 	const char *name;
 	const char *parent = NULL;
 
 	if (!vma->vm_file)
 		return false;
-	dentry = vma->vm_file->f_path.dentry;
-	if (!dentry || !dentry->d_name.name)
-		return false;
 	if (!(vma->vm_flags & VM_READ) || (vma->vm_flags & VM_EXEC) ||
 	    !(vma->vm_flags & (VM_SHARED | VM_MAYSHARE)))
+		return false;
+	/* SensorDirectChannel queues live in a named shared mapping.  The name
+	 * is chosen by the app (for example "MrpcsSensorDirect") and is not
+	 * required to contain ashmem/memfd, so accept any tmpfs-backed shared
+	 * file instead.  The later PFN checks and the gyro-only event match
+	 * still restrict what is read. */
+	inode = file_inode(vma->vm_file);
+	if (inode && inode->i_sb && inode->i_sb->s_magic == TMPFS_MAGIC)
+		return true;
+	dentry = vma->vm_file->f_path.dentry;
+	if (!dentry || !dentry->d_name.name)
 		return false;
 	name = dentry->d_name.name;
 	if (dentry->d_parent)
