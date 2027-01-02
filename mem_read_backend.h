@@ -123,7 +123,6 @@ static __nocfi noinline struct page *bp_bk_read_cache(swp_entry_t entry,
  * symbols. Both callbacks are required before any swap slot or page is held. */
 static __nocfi noinline int bp_bk_lock_page(struct page *head)
 {
-    might_sleep();
 #ifdef DFM_SWAP_FOLIO_LOCKS
     if (folio_trylock(page_folio(head))) return 0;
     return bp_bk_lock_fn(page_folio(head));

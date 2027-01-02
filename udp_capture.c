@@ -110,6 +110,11 @@ static int udp_fill_packet(struct sk_buff *skb, struct udp_cap_packet *out)
     udp = udp_hdr(skb);
     if (!ip || !udp || ip->version != 4 || ip->protocol != IPPROTO_UDP)
         return -EINVAL;
+    /* Downlink capture is for remote traffic.  Reject loopback before any
+     * length-dependent work so local sends do not get a payload-size timing
+     * signature from the capture probe. */
+    if ((ntohl(ip->saddr) >> 24) == 127 || (ntohl(ip->daddr) >> 24) == 127)
+        return -EINVAL;
 
     plen = ntohs(udp->len);
     if (plen < (int)sizeof(*udp))

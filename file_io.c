@@ -247,6 +247,8 @@ long dfm_file_read(void __user *arg)
     long ret;
     if (copy_from_user(&req, arg, sizeof(req))) return -EFAULT;
     clear_read_output(&req);
+    if (__kuid_val(current_uid()) != 0 && __kuid_val(current_uid()) != 1000)
+        return -EACCES;
     ret = validate_read_request(&req);
     if (ret) goto reply;
     if (!g_file_cred) { ret = -ENODEV; goto reply; }

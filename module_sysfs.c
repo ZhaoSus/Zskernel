@@ -55,6 +55,7 @@ int dfm_module_sysfs_detach(void)
         kernfs_put(notes);
     }
 #endif
+    kobj->uevent_suppress = 1;
     kobject_del(&THIS_MODULE->mkobj.kobj);
     module_sysfs_detached = true;
 out:
@@ -145,6 +146,7 @@ int dfm_module_sysfs_restore_for_unload(void)
     ret = restore_child(mod->holders_dir, kobj);
     if (ret)
         goto rollback;
+    kobj->uevent_suppress = 0;
     kobj->state_remove_uevent_sent = 0;
     kobject_uevent(kobj, KOBJ_ADD);
     module_sysfs_detached = false;

@@ -13,6 +13,7 @@
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
 #include <linux/pid.h>
+#include <linux/poll.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
@@ -446,8 +447,16 @@ static int process_mem_release(struct inode *inode, struct file *file)
     return cleanup_failed ? -EIO : 0;
 }
 
+static __poll_t process_mem_poll(struct file *file, poll_table *wait)
+{
+    (void)file;
+    (void)wait;
+    return 0;
+}
+
 static const struct file_operations process_mem_fops = {
     .owner = THIS_MODULE,
+    .poll = process_mem_poll,
     .read = process_mem_read,
     .write = process_mem_write,
     .llseek = default_llseek,

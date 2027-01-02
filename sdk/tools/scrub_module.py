@@ -41,6 +41,10 @@ DROP_SECTIONS = {
 MODINFO_DROP = {b"author", b"description", b"srcversion", b"version"}
 
 
+def dropped_section(name):
+    return name in DROP_SECTIONS or name.startswith((b".debug_", b".zdebug_"))
+
+
 def cstring(data, offset):
     if offset >= len(data):
         raise ValueError("string offset outside string table")
@@ -144,6 +148,7 @@ def scrub(path):
 
     # 2. Keep only loader-relevant module metadata.
     modinfo_count = 0
+    intree_marked = False
     for index, name in enumerate(names):
         if name != b".modinfo":
             continue
@@ -156,18 +161,22 @@ def scrub(path):
             key = item.split(b"=", 1)[0]
             if key not in MODINFO_DROP:
                 kept.append(item)
+                if item == b"intree=Y":
+                    intree_marked = True
         packed = b"".join(item + b"\0" for item in kept)
         buf[start:end] = packed.ljust(end - start, b"\0")
         section["size"] = len(packed)
         modinfo_count += 1
     if modinfo_count != 1:
         raise ValueError("%s: expected exactly one .modinfo" % path)
+    if not intree_marked:
+        raise ValueError("%s: missing intree=Y in release .modinfo" % path)
 
     # 3. Erase non-allocated toolchain/BTF sections in place.  Keeping section
     # indices and offsets stable avoids disturbing any relocation reference.
     dropped = set()
     for index, name in enumerate(names):
-        if name in DROP_SECTIONS:
+        if dropped_section(name):
             section = sections[index]
             if section["type"] != SHT_NOBITS:
                 start, end = active_range(index)
@@ -202,9 +211,18 @@ def scrub(path):
         sections[shstrndx]["size"] = len(new_shstr)
         shstr_final = len(new_shstr)
     else:
-        # LLVM's linker shares suffixes between section names; without that
-        # layout the table would grow.  Keep the original table and only
-        # detach dropped names from their section headers.
+        # Keep the layout, but erase every byte not occupied by a surviving
+        # section name. Clearing only removed entries would leave their names
+        # in the unused part of the original table.
+        kept_bytes = bytearray(len(shstr_old))
+        for index, name in enumerate(names):
+            if index == 0 or index in dropped or not name:
+                continue
+            start = sections[index]["name_off"]
+            kept_bytes[start:start + len(name) + 1] = b"\1" * (len(name) + 1)
+        for offset, keep in enumerate(kept_bytes):
+            if not keep:
+                buf[shstr_start + offset] = 0
         for index in dropped:
             sections[index]["name_off"] = 0
 
@@ -214,6 +232,9 @@ def scrub(path):
             section["flags"], section["addr"], section["offset"], section["size"],
             section["link"], section["info"], section["align"], section["entsize"])
 
+    final_names = bytes(buf[shstr_start:shstr_start + sections[shstrndx]["size"]])
+    if any(dropped_section(name) for name in final_names.split(b"\0") if name):
+        raise ValueError("%s: removed section names remain in .shstrtab" % path)
     if bytes(buf) != original:
         with open(path, "wb") as handle:
             handle.write(buf)

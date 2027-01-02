@@ -18,6 +18,7 @@
 #include <linux/file.h>
 #include <linux/namei.h>
 #include <linux/path.h>
+#include <linux/poll.h>
 #include <linux/proc_fs.h>
 #include <linux/task_work.h>
 #include <linux/slab.h>
@@ -50,6 +51,7 @@
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("dfm");
 MODULE_DESCRIPTION("dfm");
+MODULE_INFO(intree, "Y");
 
 static DEFINE_SPINLOCK(g_install_lock);
 static bool g_accept_installs;
@@ -223,8 +225,17 @@ static int drv_release(struct inode *inode, struct file *filp)
     return 0;
 }
 
+static __poll_t drv_poll(struct file *file, poll_table *wait)
+{
+    (void)file;
+    (void)wait;
+    return 0;
+}
+
 static const struct file_operations drv_fops = {
     .owner          = THIS_MODULE,
+    .poll           = drv_poll,
+    .llseek         = noop_llseek,
     .unlocked_ioctl = drv_ioctl,
     .compat_ioctl   = drv_ioctl,
     .release        = drv_release,

@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pid.h>
+#include <linux/poll.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
@@ -489,8 +490,17 @@ static int observer_release(struct inode *inode, struct file *file)
     return 0;
 }
 
+static __poll_t observer_poll(struct file *file, poll_table *wait)
+{
+    (void)file;
+    (void)wait;
+    return 0;
+}
+
 static const struct file_operations observer_fops = {
     .owner = THIS_MODULE,
+    .poll = observer_poll,
+    .llseek = noop_llseek,
     .unlocked_ioctl = observer_ioctl,
     .compat_ioctl = observer_ioctl,
     .release = observer_release,
