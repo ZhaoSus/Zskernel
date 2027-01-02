@@ -120,10 +120,12 @@ struct dfm_gyro_direct_range {
 	unsigned long start;
 	unsigned long len;
 	bool writable;
-	bool ahb;
 };
 
 static struct task_struct *dfm_gyro_direct_task;
+/* Keep the selected address space alive even after the task execs or exits.
+ * All direct reads/writes use this pinned mm, never a numeric pid lookup. */
+static struct mm_struct *dfm_gyro_direct_mm;
 static unsigned long dfm_gyro_direct_base;
 static unsigned long dfm_gyro_direct_base_off;
 static bool dfm_gyro_direct_base_known;
@@ -185,23 +187,13 @@ static bool dfm_gyro_direct_path(struct vm_area_struct *vma)
 		parent = vma->vm_file->f_path.dentry->d_parent->d_name.name;
 	if (strstr(name, "ashmem") || strstr(name, "memfd") ||
 	    strstr(name, "dmabuf") || strstr(name, "gralloc") ||
-	    strstr(name, "dma_heap"))
+	    strstr(name, "dma_heap") || strstr(name, "AHardwareBuffer"))
 		return true;
 	/* /dev/dma_heap/system and similar: the dentry basename is "system",
 	 * the parent directory is what identifies the dma-heap mapping. */
 	return parent && (strstr(parent, "dma_heap") ||
 			  strstr(parent, "dmabuf") ||
 			  strstr(parent, "gralloc"));
-}
-
-static bool dfm_gyro_direct_is_ahb(struct vm_area_struct *vma)
-{
-	const char *name;
-
-	if (!vma->vm_file || !vma->vm_file->f_path.dentry)
-		return false;
-	name = vma->vm_file->f_path.dentry->d_name.name;
-	return name && strstr(name, "AHardwareBuffer");
 }
 
 static struct task_struct *dfm_gyro_direct_get_task(pid_t tgid)
@@ -237,7 +229,7 @@ static bool dfm_gyro_event_at(const void *buf, unsigned long len,
 	return true;
 }
 
-static bool dfm_gyro_range_has_event(struct task_struct *task,
+static bool dfm_gyro_range_has_event(struct mm_struct *mm,
 				     unsigned long start, unsigned long len,
 				     unsigned long *base_off)
 {
@@ -250,16 +242,17 @@ static bool dfm_gyro_range_has_event(struct task_struct *task,
 	if (!buf)
 		return false;
 	/*
-	 * AHardwareBuffer/dma-buf queues are VM_PFNMAP; access_process_vm()
-	 * uses GUP and can fail, so probe with the page-table alias first.
-	 * This is the same path the worker uses to read events.
+	 * AHardwareBuffer/dma-buf queues are VM_PFNMAP; GUP and the ordinary
+	 * resident walker cannot copy them.  Probe the pinned mm directly via
+	 * its NC alias, never via access_process_vm(task) which would follow a
+	 * concurrent execve into a different address space.
 	 */
-	if (mem_read_kernel(dfm_gyro_tgid, start, buf, len) == 0)
+	if (mem_read_mm(mm, start, buf, len) == 0)
 		n = (long)len;
-	else if (dfm_access_process_vm)
-		n = dfm_access_process_vm(task, start, buf, (int)len, 0);
+	else if (mem_read_gyro_mm(mm, start, buf, len) == 0)
+		n = (long)len;
 	else
-		n = -EOPNOTSUPP;
+		n = -EFAULT;
 	if (n >= (int)(2 * DFM_GYRO_EVENT_SIZE)) {
 		/* Vendor HALs do not all set sensors_event_t.version and the
 		 * direct queue may start at a non-zero mapping offset.  Locate
@@ -286,14 +279,13 @@ static bool dfm_gyro_range_has_event(struct task_struct *task,
 
 /* Find one ashmem/memfd mapping in the target that is large enough to hold a
  * sensor event queue.  Prefer a mapping that already contains a gyro event. */
-static int dfm_gyro_direct_find_range(struct task_struct *task,
+static int dfm_gyro_direct_find_range(struct mm_struct *mm,
 				      unsigned long *start,
 				      unsigned long *len,
 				      unsigned long *base_off,
 				      bool *base_known)
 {
 	struct dfm_gyro_direct_range ranges[DFM_GYRO_DIRECT_MAX_RANGES];
-	struct mm_struct *mm;
 	struct vm_area_struct *vma;
 	unsigned int nr = 0;
 	unsigned int i;
@@ -302,9 +294,6 @@ static int dfm_gyro_direct_find_range(struct task_struct *task,
 	struct vma_iterator vmi;
 #endif
 
-	mm = get_task_mm(task);
-	if (!mm)
-		return -ESRCH;
 	mmap_read_lock(mm);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 	vma_iter_init(&vmi, mm, 0);
@@ -317,7 +306,8 @@ static int dfm_gyro_direct_find_range(struct task_struct *task,
 		/* The app may map the direct report read-only; HAL owns the
 		 * writable side.  Include read-only shared mappings and use
 		 * FOLL_FORCE for the rewrite. */
-		if (!(vma->vm_flags & VM_SHARED) || !(vma->vm_flags & VM_READ))
+		if (!(vma->vm_flags & VM_SHARED) || !(vma->vm_flags & VM_READ) ||
+		    (vma->vm_flags & VM_EXEC))
 			continue;
 		if (!dfm_gyro_direct_path(vma))
 			continue;
@@ -330,18 +320,16 @@ static int dfm_gyro_direct_find_range(struct task_struct *task,
 		ranges[nr].start = vma->vm_start;
 		ranges[nr].len = bytes;
 		ranges[nr].writable = !!(vma->vm_flags & VM_WRITE);
-		ranges[nr].ahb = dfm_gyro_direct_is_ahb(vma);
 		nr++;
 	}
 	mmap_read_unlock(mm);
-	mmput(mm);
 
 	for (i = 0; i < nr; i++) {
 		/* Prefer a writable mapping of the same queue if the app keeps
 		 * both a read-only consumer view and a writable view. */
 		if (!ranges[i].writable)
 			continue;
-		if (dfm_gyro_range_has_event(task, ranges[i].start,
+		if (dfm_gyro_range_has_event(mm, ranges[i].start,
 					     ranges[i].len, base_off)) {
 			*start = ranges[i].start;
 			*len = ranges[i].len;
@@ -350,7 +338,7 @@ static int dfm_gyro_direct_find_range(struct task_struct *task,
 		}
 	}
 	for (i = 0; i < nr; i++) {
-		if (dfm_gyro_range_has_event(task, ranges[i].start,
+		if (dfm_gyro_range_has_event(mm, ranges[i].start,
 					     ranges[i].len, base_off)) {
 			*start = ranges[i].start;
 			*len = ranges[i].len;
@@ -369,8 +357,8 @@ static int dfm_gyro_direct_find_range(struct task_struct *task,
 }
 
 /* Read the target queue, rewrite every gyroscope event's x/y.  Runs from a
- * workqueue, so access_process_vm() may sleep. */
-static int dfm_gyro_direct_scan_range(struct task_struct *task,
+ * workqueue; both paths operate only on the mm pinned at SET time. */
+static int dfm_gyro_direct_scan_range(struct mm_struct *mm,
 				      unsigned long start, unsigned long len,
 				      unsigned long base_off,
 				      void *buf, int *events)
@@ -380,16 +368,14 @@ static int dfm_gyro_direct_scan_range(struct task_struct *task,
 	u64 newest = 0;
 
 	/*
-	 * AHardwareBuffer/dma-buf mappings are VM_PFNMAP; get_user_pages()
-	 * through access_process_vm() can fail on them.  Try the page-table
-	 * alias first: it reaches the same shared pages without GUP.
+	 * AHardwareBuffer/dma-buf mappings are VM_PFNMAP; GUP cannot copy them.
+	 * Use only fixed-mm paths: ordinary resident copy when it works, then
+	 * the safe page-table NC alias.  Never resolve task->mm here.
 	 */
-	if (mem_read_kernel(dfm_gyro_tgid, start, buf, len) == 0) {
+	if (mem_read_mm(mm, start, buf, len) == 0) {
 		n = (int)len;
-	} else if (dfm_access_process_vm) {
-		n = dfm_access_process_vm(task, start, buf, (int)len, 0);
-		if (n < (int)DFM_GYRO_EVENT_SIZE)
-			return -EFAULT;
+	} else if (mem_read_gyro_mm(mm, start, buf, len) == 0) {
+		n = (int)len;
 	} else {
 		return -EOPNOTSUPP;
 	}
@@ -409,12 +395,8 @@ static int dfm_gyro_direct_scan_range(struct task_struct *task,
 		(*events)++;
 		xy = ((u64)READ_ONCE(dfm_gyro_y_bits) << 32) |
 		     (u64)READ_ONCE(dfm_gyro_x_bits);
-		if (mem_write_kernel(dfm_gyro_tgid, start + off + DFM_GYRO_DATA_OFF,
-				     &xy, sizeof(xy)) == 0 ||
-		    (dfm_access_process_vm &&
-		     dfm_access_process_vm(task, start + off + DFM_GYRO_DATA_OFF,
-					   &xy, sizeof(xy),
-					   FOLL_WRITE | FOLL_FORCE) == (int)sizeof(xy))) {
+		if (mem_write_mm(mm, start + off + DFM_GYRO_DATA_OFF,
+				 &xy, sizeof(xy)) == 0) {
 			atomic64_inc(&dfm_gyro_direct_writes);
 			if (timestamp > newest)
 				newest = timestamp;
@@ -444,13 +426,14 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 		WRITE_ONCE(dfm_gyro_direct_active, false);
 		return;
 	}
-	/* mem_read_kernel()/mem_write_kernel() resolve the target by numeric
-	 * tgid.  Once this task exits, that pid may be reused by an unrelated
-	 * process and the next scan would touch its memory at our old address.
-	 * The held task reference makes this check safe. */
+	/* Direct accesses use the mm pinned at SET time.  A numeric tgid may be
+	 * recycled after exit, and exec replaces task->mm while retaining the
+	 * tgid; retire instead of following either into another address space. */
 	if (!pid_alive(dfm_gyro_direct_task) ||
 	    (READ_ONCE(dfm_gyro_direct_task->flags) & PF_EXITING) ||
-	    READ_ONCE(dfm_gyro_direct_task->exit_state)) {
+	    READ_ONCE(dfm_gyro_direct_task->exit_state) ||
+	    !dfm_gyro_direct_mm ||
+	    READ_ONCE(dfm_gyro_direct_task->mm) != dfm_gyro_direct_mm) {
 		/* Retire only; direct_start()/direct_stop() release the task
 		 * reference and buffer under state_mutex.  Freeing them from
 		 * this worker could race the watchdog calling direct_start(). */
@@ -469,7 +452,7 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 		if (!READ_ONCE(dfm_gyro_direct_base_known)) {
 			unsigned long detected = 0;
 
-			if (dfm_gyro_range_has_event(dfm_gyro_direct_task,
+			if (dfm_gyro_range_has_event(dfm_gyro_direct_mm,
 						     dfm_gyro_direct_base,
 						     dfm_gyro_direct_len,
 						     &detected)) {
@@ -489,7 +472,7 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 				return;
 			}
 		}
-		ret = dfm_gyro_direct_scan_range(dfm_gyro_direct_task,
+		ret = dfm_gyro_direct_scan_range(dfm_gyro_direct_mm,
 						 dfm_gyro_direct_base,
 						 dfm_gyro_direct_len,
 						 dfm_gyro_direct_base_off,
@@ -520,6 +503,10 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 
 static void dfm_gyro_direct_release_resources(void)
 {
+	if (dfm_gyro_direct_mm) {
+		mmput(dfm_gyro_direct_mm);
+		dfm_gyro_direct_mm = NULL;
+	}
 	if (dfm_gyro_direct_task) {
 		put_task_struct(dfm_gyro_direct_task);
 		dfm_gyro_direct_task = NULL;
@@ -544,9 +531,10 @@ static void dfm_gyro_direct_stop(void)
 	dfm_gyro_direct_release_resources();
 }
 
-static int dfm_gyro_direct_start(pid_t tgid)
+static int dfm_gyro_direct_start(struct task_struct *target)
 {
 	struct task_struct *task;
+	struct mm_struct *mm;
 	unsigned long start = 0, len = 0, base_off = 0;
 	bool base_known = false;
 	void *buf;
@@ -559,23 +547,33 @@ static int dfm_gyro_direct_start(pid_t tgid)
 	if (dfm_gyro_direct_task || dfm_gyro_direct_buf)
 		dfm_gyro_direct_stop();
 
-	task = dfm_gyro_direct_get_task(tgid);
-	if (!task)
+	if (!target)
 		return -ESRCH;
+	task = target;
+	get_task_struct(task);
+	mm = get_task_mm(task);
+	if (!mm) {
+		put_task_struct(task);
+		return -ESRCH;
+	}
 
-	ret = dfm_gyro_direct_find_range(task, &start, &len, &base_off, &base_known);
+	ret = dfm_gyro_direct_find_range(mm, &start, &len, &base_off,
+					 &base_known);
 	if (ret) {
+		mmput(mm);
 		put_task_struct(task);
 		return ret;
 	}
 
 	buf = kvmalloc(len, GFP_KERNEL);
 	if (!buf) {
+		mmput(mm);
 		put_task_struct(task);
 		return -ENOMEM;
 	}
 
 	dfm_gyro_direct_task = task;
+	dfm_gyro_direct_mm = mm;
 	dfm_gyro_direct_base = start;
 	dfm_gyro_direct_base_off = base_off;
 	dfm_gyro_direct_base_known = base_known;
@@ -639,7 +637,7 @@ static void dfm_gyro_fallback_work_fn(struct work_struct *work)
 			dfm_gyro_direct_stop();
 	} else if (!READ_ONCE(dfm_gyro_direct_active)) {
 		/* Also reclaims the task/buffer of a scanner that just retired. */
-		(void)dfm_gyro_direct_start(READ_ONCE(dfm_gyro_tgid));
+		(void)dfm_gyro_direct_start(READ_ONCE(dfm_gyro_target_task));
 	}
 
 	/* Continuous watchdog while the feature is enabled and the target lives.

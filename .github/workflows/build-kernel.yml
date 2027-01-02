@@ -388,6 +388,11 @@ jobs:
           RELEASE_ID: ${{ steps.release.outputs.release_id }}
         run: |
           set -euo pipefail
+          # Loaders released before the -x rename still request these legacy
+          # names. Publish byte-identical compatibility copies with matching
+          # checksum filenames so they can update before enforcing the new ABI.
+          cp out/ZSDriverLoader-x.sh out/ZSDriverLoader.sh
+          (cd out && sha256sum ZSDriverLoader.sh > ZSDriverLoader.sh.sha256)
           files=(
             out/*.tar.gz
             out/*.tar.gz.sha256
@@ -395,6 +400,8 @@ jobs:
             out/*.ko.zip.sha256
             out/ZSDriverLoader-x.sh
             out/ZSDriverLoader-x.sh.sha256
+            out/ZSDriverLoader.sh
+            out/ZSDriverLoader.sh.sha256
           )
           gh release upload "$RELEASE_TAG" "${files[@]}"
 

@@ -294,6 +294,7 @@ namespace dfm {
     }
 
     bool get_tls(int pid, uint64_t& tls) {
+        tls = 0;
         mem_get_tls_req req{};
         req.pid = pid;
 

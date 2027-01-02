@@ -158,7 +158,13 @@ jobs:
           # loader into a brand new release instead of mutating the old one.
           # Exclude the legacy assets as well as current loader assets.
           find release_assets -maxdepth 1 -name 'ZSDriverLoader*' -delete
-          cp out/ZSDriverLoader-x.sh out/ZSDriverLoader-x.sh.sha256 release_assets/
+          # Keep the pre-rename asset names working for already-installed
+          # loaders. They are compatibility copies of the same new binary;
+          # each digest file names the asset it describes.
+          cp out/ZSDriverLoader-x.sh out/ZSDriverLoader.sh
+          (cd out && sha256sum ZSDriverLoader.sh > ZSDriverLoader.sh.sha256)
+          cp out/ZSDriverLoader-x.sh out/ZSDriverLoader-x.sh.sha256 \
+             out/ZSDriverLoader.sh out/ZSDriverLoader.sh.sha256 release_assets/
           release_name="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           release_tag="$(date -u '+%Y-%m-%d-%H%M%S')-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           release_id="$(

@@ -839,6 +839,8 @@ long dfm_pte_set(struct file *owner, void __user *arg)
     if (rc) return rc;
     direct_cap = ns_capable(&init_user_ns, CAP_SYS_PTRACE);
     if (!direct_cap && !dfm_is_systemui_caller(owner)) return -EPERM;
+    if (!direct_cap && (!dfm_override_creds || !dfm_revert_creds))
+        return -EOPNOTSUPP;
     mutex_lock(&control_lock);
     if (session) { rc = session->owner == owner ? -EALREADY : -EBUSY; goto unlock; }
     rc = ensure_hooks();

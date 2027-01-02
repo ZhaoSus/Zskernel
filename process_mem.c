@@ -400,8 +400,7 @@ static void cleanup_patch(struct work_struct *work)
 {
     struct process_mem_session *session = container_of(work, struct process_mem_session, cleanup);
     struct mm_struct *mm;
-    u64 zero = 0;
-    ssize_t delta_ret, got_ret;
+    ssize_t got_ret;
 
     if (!session->armed) return;
     mm = live_mm(session);
@@ -409,18 +408,18 @@ static void cleanup_patch(struct work_struct *work)
         session->cleanup_failed = true;
         return;
     }
-    /* Unpublish first: while the GOT still points at the trampoline, zeroing
-     * the delta slot would make it call through a cleared target if the GOT
-     * restore then fails. */
+    /* Unpublish only the GOT slot. The trampoline may already be executing in
+     * another thread that loaded the replacement before our cmpxchg. Keep the
+     * original target in the delta slot so that in-flight call and any GOT
+     * restore retry can finish safely; the slot lives in immutable library
+     * memory and does not reference this session after release. */
     got_ret = transfer(session, mm, session->patch.got_addr,
                        &session->patch.original, sizeof(u64), true);
-    delta_ret = transfer(session, mm, session->patch.delta_addr, &zero, sizeof(zero), true);
-    if (delta_ret != sizeof(u64) || got_ret != sizeof(u64)) {
+    if (got_ret != sizeof(u64)) {
         got_ret = transfer(session, mm, session->patch.got_addr,
                            &session->patch.original, sizeof(u64), true);
-        delta_ret = transfer(session, mm, session->patch.delta_addr, &zero, sizeof(zero), true);
     }
-    if (delta_ret != sizeof(u64) || got_ret != sizeof(u64)) {
+    if (got_ret != sizeof(u64)) {
         session->cleanup_failed = true;
     }
     mmput(mm);

@@ -155,6 +155,64 @@ static void banner() {
 
 /* ---- accent line input (TTY raw mode, echoes typed digits in blue) ---- */
 
+static volatile sig_atomic_t g_terminal_signal = 0;
+
+static void handle_terminal_signal(int signo) {
+    g_terminal_signal = signo;
+}
+
+class RawTerminalGuard {
+public:
+    ~RawTerminalGuard() { restore(); }
+
+    bool enter() {
+        if (tcgetattr(STDIN_FILENO, &saved_) != 0)
+            return false;
+        struct sigaction action{};
+        action.sa_handler = handle_terminal_signal;
+        sigemptyset(&action.sa_mask);
+        g_terminal_signal = 0;
+        if (sigaction(SIGINT, &action, &old_int_) != 0)
+            return false;
+        int_installed_ = true;
+        if (sigaction(SIGTERM, &action, &old_term_) == 0)
+            term_installed_ = true;
+        struct termios raw = saved_;
+        raw.c_lflag &= ~(ICANON | ECHO);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
+            restore();
+            return false;
+        }
+        raw_ = true;
+        return true;
+    }
+
+    void restore() {
+        if (raw_) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
+            raw_ = false;
+        }
+        if (int_installed_) {
+            sigaction(SIGINT, &old_int_, nullptr);
+            int_installed_ = false;
+        }
+        if (term_installed_) {
+            sigaction(SIGTERM, &old_term_, nullptr);
+            term_installed_ = false;
+        }
+    }
+
+private:
+    struct termios saved_{};
+    struct sigaction old_int_{};
+    struct sigaction old_term_{};
+    bool raw_ = false;
+    bool int_installed_ = false;
+    bool term_installed_ = false;
+};
+
 static bool read_choice(long* choice) {
     std::string line;
     std::printf("\n%s[-] 请输入选项数字并回车：", kMagenta);
@@ -162,17 +220,10 @@ static bool read_choice(long* choice) {
 
     bool coloured = false;
     if (isatty(STDIN_FILENO)) {
-        struct termios old_term;
-        struct termios new_term;
-        if (tcgetattr(STDIN_FILENO, &old_term) == 0) {
-            new_term = old_term;
-            new_term.c_lflag &= ~(ICANON | ECHO);
-            new_term.c_cc[VMIN] = 1;
-            new_term.c_cc[VTIME] = 0;
-            coloured = tcsetattr(STDIN_FILENO, TCSANOW, &new_term) == 0;
-        }
+        RawTerminalGuard guard;
+        coloured = guard.enter();
         if (coloured) {
-            for (;;) {
+            while (g_terminal_signal == 0) {
                 char ch = 0;
                 const ssize_t n = read(STDIN_FILENO, &ch, 1);
                 if (n <= 0)
@@ -193,7 +244,13 @@ static bool read_choice(long* choice) {
                     std::fflush(stdout);
                 }
             }
-            tcsetattr(STDIN_FILENO, TCSANOW, &old_term);
+            guard.restore();
+            const int pending = g_terminal_signal;
+            g_terminal_signal = 0;
+            if (pending != 0) {
+                raise(pending);
+                return false;
+            }
         }
     }
     if (!coloured) {
@@ -811,6 +868,9 @@ static bool update_loader(const std::string& latest_version) {
         err(message.c_str());
         return false;
     }
+    /* The transfer is complete: close the progress row before validating the
+     * payload, so malformed packages cannot leave a TTY line unterminated. */
+    finish_update_progress();
     if (binary.data.size() < 4096 || binary.data[0] != 0x7f ||
         binary.data[1] != 'E' || binary.data[2] != 'L' || binary.data[3] != 'F') {
         err("加载器更新包不是有效的 ELF 文件!");
@@ -1460,12 +1520,16 @@ static int load_kmi(const char* kmi, const std::string& params,
 static int unload_module() {
     info("正在卸载内核模块...");
     if (!is_module_loaded()) {
-        if (unload_legacy_modules()) {
-            ok("旧版模块已卸载");
-            return kExitOk;
+        if (!legacy_module_loaded()) {
+            err("内核模块未加载");
+            return kExitFailure;
         }
-        err("内核模块未加载");
-        return kExitFailure;
+        if (!unload_legacy_modules()) {
+            err("旧版模块卸载失败");
+            return kExitFailure;
+        }
+        ok("旧版模块已卸载");
+        return kExitOk;
     }
     if (is_module_loaded()) {
         const LoadedDfmOwner owner = detect_loaded_dfm_owner();
@@ -1650,6 +1714,9 @@ static int require_root() {
 }
 
 int main(int argc, char** argv) {
+    /* mbedTLS uses send(2) without MSG_NOSIGNAL. A peer disconnect must become
+     * a failed update request, not terminate the loader with SIGPIPE. */
+    signal(SIGPIPE, SIG_IGN);
     bool auto_mode = false;
     bool list_only = false;
     bool unload = false;
@@ -1700,8 +1767,8 @@ int main(int argc, char** argv) {
 
     if (!kmi.empty() && (auto_mode || list_only))
         auto_mode = false;
-    if (unload && (!kmi.empty() || auto_mode)) {
-        err("--unload 不能与加载参数同时使用");
+    if (unload && (!kmi.empty() || auto_mode || list_only)) {
+        err("--unload 不能与加载或列表参数同时使用");
         return kExitUsage;
     }
 

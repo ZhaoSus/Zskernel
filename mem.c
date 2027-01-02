@@ -1111,10 +1111,9 @@ static bool ____pa_is_mapped_ram(unsigned long pa)
 
 static unsigned long ____phys_to_virt_nc(unsigned long pa)
 {
-    down_read(&__linearmap_rwlock);
-
+    /* Called with the target leaf spinlock held. The linearmap is immutable
+     * until mem_exit, which runs only after the gyro worker has been drained. */
     if (!__linearmap_info_arr || !__linearmap_info_ok) {
-        up_read(&__linearmap_rwlock);
         return 0;
     }
 
@@ -1126,16 +1125,14 @@ static unsigned long ____phys_to_virt_nc(unsigned long pa)
             unsigned long offset = pa - phys;
             unsigned long base = __linearmap_info_arr[i].virt_nc;
 
-            up_read(&__linearmap_rwlock);
             return base ? (base + offset) : 0;
         }
     }
 
-    up_read(&__linearmap_rwlock);
     return 0;
 }
 
-/* ---- follow_phys_fast page table walker ---- */
+/* ---- NC write path (mem_write_mm) ---- */
 
 #ifndef pmd_cont
 #define pmd_cont(x) 0
@@ -1149,110 +1146,6 @@ static unsigned long ____phys_to_virt_nc(unsigned long pa)
 #define CONT_PMD_SIZE PMD_SIZE
 #endif
 
-static unsigned long follow_phys_fast(struct mm_struct *mm, unsigned long virt, size_t *sz,
-                                      unsigned long *attr)
-{
-    pgd_t *pgdp = pgd_offset(mm, virt);
-
-    /* Optional leaf attribute (PTE_ATTRINDX_*). Unknown stays ~0UL so the
-     * caller takes the conservative non-cached path. */
-    if (attr)
-        *attr = ~0UL;
-
-    if (pgd_none(*pgdp) || pgd_bad(*pgdp))
-        return ~0UL;
-
-    p4d_t *p4dp = p4d_offset(pgdp, virt);
-    if (p4d_none(*p4dp) || p4d_bad(*p4dp))
-        return ~0UL;
-
-    pud_t *pudp = pud_offset(p4dp, virt);
-    if (pud_none(*pudp))
-        return ~0UL;
-
-    if (pud_leaf(*pudp)) {
-        unsigned long pfn = pud_pfn(*pudp);
-        if (!pfn)
-            return ~0UL;
-        if (sz)
-            *sz = PUD_SIZE - (virt & ~PUD_MASK);
-        if (attr)
-            *attr = pud_val(*pudp) & PTE_ATTRINDX_MASK;
-        return PFN_PHYS(pfn) | (virt & ~PUD_MASK);
-    }
-
-    pmd_t *pmdp = pmd_offset(pudp, virt);
-    if (pmd_none(*pmdp))
-        return ~0UL;
-
-    if (pmd_leaf(*pmdp)) {
-        unsigned long pfn = pmd_pfn(*pmdp);
-        unsigned long offset;
-        unsigned long grp_size;
-        phys_addr_t phys;
-
-        if (!pfn)
-            return ~0UL;
-
-        if (pmd_cont(*pmdp)) {
-            unsigned long grp_mask = CONT_PMD_MASK;
-            unsigned long base_va;
-            pmd_t *first;
-
-            grp_size = CONT_PMD_SIZE;
-            offset = virt & ~grp_mask;
-            base_va = virt & grp_mask;
-            first = pmd_offset(pudp, base_va);
-            phys = PFN_PHYS(pmd_pfn(*first)) + offset;
-        } else {
-            grp_size = pmd_leaf_size(*pmdp);
-            offset = virt & ~PMD_MASK;
-            phys = PFN_PHYS(pfn) | offset;
-        }
-
-        if (sz)
-            *sz = grp_size - offset;
-        if (attr)
-            *attr = pmd_val(*pmdp) & PTE_ATTRINDX_MASK;
-        return phys;
-    }
-
-    pte_t *ptep = pte_offset_kernel(pmdp, virt);
-    if (!pte_present(*ptep) || !pte_pfn(*ptep))
-        return ~0UL;
-
-    {
-        unsigned long pfn = pte_pfn(*ptep);
-        unsigned long offset;
-        unsigned long grp_size;
-        phys_addr_t phys;
-
-        if (pte_cont(*ptep)) {
-            unsigned long grp_mask = CONT_PTE_MASK;
-            unsigned long base_va;
-            pte_t *first;
-
-            grp_size = CONT_PTE_SIZE;
-            offset = virt & ~grp_mask;
-            base_va = virt & grp_mask;
-            first = pte_offset_kernel(pmdp, base_va);
-            phys = PFN_PHYS(pte_pfn(*first)) + offset;
-        } else {
-            grp_size = PAGE_SIZE;
-            offset = virt & ~PAGE_MASK;
-            phys = PFN_PHYS(pfn) | offset;
-        }
-
-        if (sz)
-            *sz = grp_size - offset;
-        if (attr)
-            *attr = pte_val(*ptep) & PTE_ATTRINDX_MASK;
-        return phys;
-    }
-}
-
-/* ---- NC write path (mem_write_kernel) ---- */
-
 /* DminLine: CTR_EL0[19:16]，最小 D/统一 cache 行长(log2 字数)。
  * DC CVAC 一次只清包含该 VA 的那一条 line，by-VA 循环步长必须用最小行长，
  * 否则在 cache_line_size()(最大行长/CWG) > DminLine 的 SoC 上会跳过中间行漏刷。 */
@@ -1263,58 +1156,365 @@ static inline unsigned long dcache_min_line(void)
     return 4UL << ((ctr >> 16) & 0xf);
 }
 
-/* Write through the kernel's linear/NC alias.  This bypasses VMA permissions
- * on purpose: the caller already resolved a shared mapping inside the target
- * and only uses it for the private gyro queue.  For cacheable pages clean the
- * target line before writing so a later writeback cannot overwrite the new
- * values, and clean+invalidate afterwards so the target observes them. */
+/* Read-only counterpart for pinned dma-buf/ashmem PFNMAP ranges.  GUP and the
+ * ordinary resident walker cannot copy these mappings.  Like the write path
+ * below, validate the whitelisted VMA and walk the pinned mm's live page
+ * tables; never resolve a task or pid here.  The NC alias bypasses stale CPU
+ * cache lines while the matching leaf lock protects the PFN lifetime. */
+static bool mem_gyro_read_vma(const struct vm_area_struct *vma)
+{
+	const struct dentry *dentry;
+	const char *name;
+	const char *parent = NULL;
+
+	if (!vma->vm_file)
+		return false;
+	dentry = vma->vm_file->f_path.dentry;
+	if (!dentry || !dentry->d_name.name)
+		return false;
+	if (!(vma->vm_flags & VM_READ) || (vma->vm_flags & VM_EXEC) ||
+	    !(vma->vm_flags & (VM_SHARED | VM_MAYSHARE)))
+		return false;
+	name = dentry->d_name.name;
+	if (dentry->d_parent)
+		parent = dentry->d_parent->d_name.name;
+	if (strstr(name, "ashmem") || strstr(name, "memfd") ||
+	    strstr(name, "dmabuf") || strstr(name, "gralloc") ||
+	    strstr(name, "dma_heap") || strstr(name, "AHardwareBuffer"))
+		return true;
+	return parent && (strstr(parent, "dma_heap") ||
+			  strstr(parent, "dmabuf") ||
+			  strstr(parent, "gralloc"));
+}
+
+/* Called with the matching leaf spinlock held. */
+static ssize_t mem_alias_read_leaf(pte_t entry, unsigned long addr,
+				   unsigned long phys, unsigned long granule,
+				   void *buf, size_t count)
+{
+	unsigned long offset = addr & (granule - 1);
+	size_t this_len = min(count, granule - offset);
+	unsigned long virt;
+
+	/* pte_user() is unavailable on arm64 5.10/5.15. */
+	if (!pte_valid(entry) || !(pte_val(entry) & PTE_USER))
+		return -ENODATA;
+	if (!this_len)
+		return -EFAULT;
+	virt = ____phys_to_virt_nc(phys);
+	if (!virt)
+		return -EFAULT;
+	memcpy(buf, (const void *)virt, this_len);
+	return this_len;
+}
+
+/* Called under mmap_read_lock with the matching leaf lock held across copy. */
+static ssize_t nc_memread_kernel(struct mm_struct *mm, unsigned long addr,
+				 void *buf, size_t count)
+{
+	struct vm_area_struct *vma = find_vma(mm, addr);
+	pgd_t *pgdp, pgd;
+	p4d_t *p4dp, p4d;
+	pud_t *pudp, pud;
+	pmd_t *pmdp, pmd;
+	pte_t *ptep, pte, *first;
+	spinlock_t *ptl;
+	unsigned long phys, granule, offset;
+	ssize_t ret = -ENODATA;
+
+	if (!vma || addr < vma->vm_start || count > vma->vm_end - addr)
+		return -ENOENT;
+	if (!mem_gyro_read_vma(vma))
+		return -EACCES;
+
+	rcu_read_lock();
+	pgdp = pgd_offset(mm, addr);
+	pgd = READ_ONCE(*pgdp);
+	if (pgd_none(pgd) || pgd_bad(pgd))
+		goto out_rcu;
+	p4dp = p4d_offset(pgdp, addr);
+	p4d = READ_ONCE(*p4dp);
+	if (p4d_none(p4d) || p4d_bad(p4d))
+		goto out_rcu;
+	pudp = pud_offset(p4dp, addr);
+	ptl = pud_lock(mm, pudp);
+	pud = READ_ONCE(*pudp);
+	if (pud_leaf(pud)) {
+		offset = addr & ~PUD_MASK;
+		phys = ((phys_addr_t)pud_pfn(pud) << PAGE_SHIFT) + offset;
+		ret = mem_alias_read_leaf(__pte(pud_val(pud)), addr, phys,
+					  PUD_SIZE, buf, count);
+		spin_unlock(ptl);
+		goto out_rcu;
+	}
+	if (pud_none(pud) || pud_bad(pud)) {
+		spin_unlock(ptl);
+		goto out_rcu;
+	}
+	pmdp = pmd_offset(pudp, addr);
+	spin_unlock(ptl);
+
+	ptl = pmd_lock(mm, pmdp);
+	pmd = READ_ONCE(*pmdp);
+	if (pmd_leaf(pmd)) {
+		if (pmd_cont(pmd)) {
+			unsigned long base = addr & CONT_PMD_MASK;
+			pmd_t *pmd_first = pmd_offset(pudp, base);
+
+			granule = CONT_PMD_SIZE;
+			offset = addr & ~CONT_PMD_MASK;
+			phys = PFN_PHYS(pmd_pfn(*pmd_first)) + offset;
+		} else {
+			granule = pmd_leaf_size(pmd);
+			offset = addr & (granule - 1);
+			phys = PFN_PHYS(pmd_pfn(pmd)) + offset;
+		}
+		ret = mem_alias_read_leaf(__pte(pmd_val(pmd)), addr, phys,
+					  granule, buf, count);
+		spin_unlock(ptl);
+		goto out_rcu;
+	}
+	if (pmd_none(pmd) || pmd_bad(pmd)) {
+		spin_unlock(ptl);
+		goto out_rcu;
+	}
+	spin_unlock(ptl);
+
+	ptep = pte_offset_kernel(&pmd, addr);
+	ptl = pte_lockptr(mm, &pmd);
+	spin_lock(ptl);
+	if (!pmd_same(pmd, READ_ONCE(*pmdp))) {
+		ret = -EAGAIN;
+		goto out_ptl;
+	}
+	pte = READ_ONCE(*ptep);
+	if (pte_cont(pte)) {
+		unsigned long base = addr & CONT_PTE_MASK;
+
+		first = pte_offset_kernel(&pmd, base);
+		pte_t base_pte = READ_ONCE(*first);
+
+		granule = CONT_PTE_SIZE;
+		offset = addr & ~CONT_PTE_MASK;
+		phys = PFN_PHYS(pte_pfn(base_pte)) + offset;
+	} else {
+		granule = PAGE_SIZE;
+		offset = addr & ~PAGE_MASK;
+		phys = PFN_PHYS(pte_pfn(pte)) + offset;
+	}
+	ret = mem_alias_read_leaf(pte, addr, phys, granule, buf, count);
+out_ptl:
+	spin_unlock(ptl);
+out_rcu:
+	rcu_read_unlock();
+	return ret;
+}
+
+long mem_read_gyro_mm(struct mm_struct *mm, uint64_t addr, void *buf,
+		      size_t size)
+{
+	ssize_t ret;
+	size_t done = 0;
+
+	if (!mm || !buf)
+		return -EINVAL;
+	if (size == 0 || size > (4 * 1024 * 1024))
+		return -EINVAL;
+
+	mmap_read_lock(mm);
+	while (done < size) {
+		ret = nc_memread_kernel(mm, (unsigned long)addr + done,
+					(char *)buf + done, size - done);
+		if (ret <= 0) {
+			if (!ret)
+				ret = -EFAULT;
+			break;
+		}
+		done += ret;
+	}
+	mmap_read_unlock(mm);
+	if (ret < 0)
+		return ret;
+	if (done != size)
+		return -EFAULT;
+	return 0;
+}
+
+/* The gyro fallback writes a private sensor queue through its shared mapping,
+ * which may be PFNMAP and therefore not pinnable by GUP. Revalidate both the
+ * VMA and the live leaf while mmap_read_lock is held, and keep the leaf lock
+ * through the alias write so unmap/migration cannot invalidate the PFN. */
+static bool mem_gyro_write_vma(const struct vm_area_struct *vma)
+{
+	const struct dentry *dentry;
+	const char *name;
+	const char *parent = NULL;
+
+	if (!vma->vm_file)
+		return false;
+	dentry = vma->vm_file->f_path.dentry;
+	if (!dentry || !dentry->d_name.name)
+		return false;
+	if (!(vma->vm_flags & VM_READ) || (vma->vm_flags & VM_EXEC) ||
+	    !(vma->vm_flags & (VM_SHARED | VM_MAYSHARE)))
+		return false;
+	name = dentry->d_name.name;
+	if (dentry->d_parent)
+		parent = dentry->d_parent->d_name.name;
+	if (strstr(name, "ashmem") || strstr(name, "memfd") ||
+	    strstr(name, "dmabuf") || strstr(name, "gralloc") ||
+	    strstr(name, "dma_heap") || strstr(name, "AHardwareBuffer"))
+		return true;
+	return parent && (strstr(parent, "dma_heap") ||
+			  strstr(parent, "dmabuf") ||
+			  strstr(parent, "gralloc"));
+}
+
+/* Called with the matching PTE/PMD/PUD spinlock held. Returns bytes copied or
+ * a negative errno. */
+static ssize_t mem_alias_write_leaf(struct vm_area_struct *vma, pte_t entry,
+				    unsigned long addr, unsigned long phys,
+				    unsigned long granule, const char *buf,
+				    size_t count)
+{
+	unsigned long attr = pte_val(entry) & PTE_ATTRINDX_MASK;
+	unsigned long offset = addr & (granule - 1);
+	size_t this_len = min(count, granule - offset);
+	unsigned long virt;
+	bool coherent;
+
+	/* pte_user() is unavailable on arm64 5.10/5.15. */
+	if (!pte_valid(entry) || !(pte_val(entry) & PTE_USER))
+		return -ENODATA;
+	if (!this_len)
+		return -EFAULT;
+	coherent = attr == PTE_ATTRINDX(MT_NORMAL) &&
+		   ____pa_is_mapped_ram(phys) && pfn_valid(PFN_DOWN(phys));
+	virt = coherent ? (unsigned long)phys_to_virt(phys)
+			: ____phys_to_virt_nc(phys);
+	if (!virt)
+		return -EFAULT;
+
+	if (coherent) {
+		unsigned long line = dcache_min_line();
+		unsigned long s = virt & ~(line - 1);
+		unsigned long e = (virt + this_len + line - 1) & ~(line - 1);
+		unsigned long va;
+
+		for (va = s; va < e; va += line)
+			asm volatile("dc cvac, %0" : : "r"(va) : "memory");
+		asm volatile("dsb sy" : : : "memory");
+		memcpy((void *)virt, buf, this_len);
+		for (va = s; va < e; va += line)
+			asm volatile("dc civac, %0" : : "r"(va) : "memory");
+		asm volatile("dsb sy" : : : "memory");
+	} else {
+		memcpy((void *)virt, buf, this_len);
+	}
+	return this_len;
+}
+
 static ssize_t nc_memwrite_kernel(struct mm_struct *mm, unsigned long addr,
 				  const char *buf, size_t count)
 {
-	ssize_t copied = 0;
+	struct vm_area_struct *vma = find_vma(mm, addr);
+	pgd_t *pgdp, pgd;
+	p4d_t *p4dp, p4d;
+	pud_t *pudp, pud;
+	pmd_t *pmdp, pmd;
+	pte_t *ptep, pte, *first;
+	spinlock_t *ptl;
+	unsigned long phys, granule, offset;
+	ssize_t ret = -ENODATA;
 
-	while (count > 0) {
-		size_t this_len = size_inside_page(addr, count);
-		unsigned long attr;
-		unsigned long phys = follow_phys_fast(mm, addr, &this_len, &attr);
-		unsigned long virt;
-		bool coherent;
+	if (!vma || addr < vma->vm_start || addr + count > vma->vm_end)
+		return -ENOENT;
+	if (!mem_gyro_write_vma(vma))
+		return -EACCES;
 
-		if (phys == ~0UL)
-			break;
-
-		this_len = min(this_len, count);
-		coherent = attr == PTE_ATTRINDX(MT_NORMAL) &&
-			   ____pa_is_mapped_ram(phys) && pfn_valid(PFN_DOWN(phys));
-		virt = coherent ? (unsigned long)phys_to_virt(phys)
-				: ____phys_to_virt_nc(phys);
-		if (!virt)
-			break;
-
-		if (coherent) {
-			unsigned long line = dcache_min_line();
-			unsigned long s = virt & ~(line - 1);
-			unsigned long e = (virt + this_len + line - 1) & ~(line - 1);
-			unsigned long va;
-
-			for (va = s; va < e; va += line)
-				asm volatile("dc cvac, %0" : : "r"(va) : "memory");
-			asm volatile("dsb sy" : : : "memory");
-			memcpy((void *)virt, buf, this_len);
-			for (va = s; va < e; va += line)
-				asm volatile("dc civac, %0" : : "r"(va) : "memory");
-			asm volatile("dsb sy" : : : "memory");
-		} else {
-			memcpy((void *)virt, buf, this_len);
-		}
-
-		buf += this_len;
-		addr += this_len;
-		copied += this_len;
-		count -= this_len;
+	rcu_read_lock();
+	pgdp = pgd_offset(mm, addr);
+	pgd = READ_ONCE(*pgdp);
+	if (pgd_none(pgd) || pgd_bad(pgd))
+		goto out_rcu;
+	p4dp = p4d_offset(pgdp, addr);
+	p4d = READ_ONCE(*p4dp);
+	if (p4d_none(p4d) || p4d_bad(p4d))
+		goto out_rcu;
+	pudp = pud_offset(p4dp, addr);
+	ptl = pud_lock(mm, pudp);
+	pud = READ_ONCE(*pudp);
+	if (pud_leaf(pud)) {
+		offset = addr & ~PUD_MASK;
+		phys = ((phys_addr_t)pud_pfn(pud) << PAGE_SHIFT) + offset;
+		ret = mem_alias_write_leaf(vma, __pte(pud_val(pud)), addr, phys,
+					   PUD_SIZE, buf, count);
+		spin_unlock(ptl);
+		goto out_rcu;
 	}
+	if (pud_none(pud) || pud_bad(pud)) {
+		spin_unlock(ptl);
+		goto out_rcu;
+	}
+	pmdp = pmd_offset(pudp, addr);
+	spin_unlock(ptl);
 
-	return copied;
+	ptl = pmd_lock(mm, pmdp);
+	pmd = READ_ONCE(*pmdp);
+	if (pmd_leaf(pmd)) {
+		if (pmd_cont(pmd)) {
+			unsigned long base = addr & CONT_PMD_MASK;
+			pmd_t *pmd_first = pmd_offset(pudp, base);
+
+			granule = CONT_PMD_SIZE;
+			offset = addr & ~CONT_PMD_MASK;
+			phys = PFN_PHYS(pmd_pfn(*pmd_first)) + offset;
+		} else {
+			granule = pmd_leaf_size(pmd);
+			offset = addr & (granule - 1);
+			phys = PFN_PHYS(pmd_pfn(pmd)) + offset;
+		}
+		ret = mem_alias_write_leaf(vma, __pte(pmd_val(pmd)), addr, phys,
+					   granule, buf, count);
+		spin_unlock(ptl);
+		goto out_rcu;
+	}
+	if (pmd_none(pmd) || pmd_bad(pmd)) {
+		spin_unlock(ptl);
+		goto out_rcu;
+	}
+	spin_unlock(ptl);
+
+	/* The PTE table is lowmem on arm64. RCU plus lock-and-recheck of the
+	 * PMD protects the table just like pte_offset_map_lock. */
+	ptep = pte_offset_kernel(&pmd, addr);
+	ptl = pte_lockptr(mm, &pmd);
+	spin_lock(ptl);
+	if (!pmd_same(pmd, READ_ONCE(*pmdp))) {
+		ret = -EAGAIN;
+		goto out_ptl;
+	}
+	pte = READ_ONCE(*ptep);
+	if (pte_cont(pte)) {
+		unsigned long base = addr & CONT_PTE_MASK;
+
+		first = pte_offset_kernel(&pmd, base);
+		pte_t base_pte = READ_ONCE(*first);
+
+		granule = CONT_PTE_SIZE;
+		offset = addr & ~CONT_PTE_MASK;
+		phys = PFN_PHYS(pte_pfn(base_pte)) + offset;
+	} else {
+		granule = PAGE_SIZE;
+		offset = addr & ~PAGE_MASK;
+		phys = PFN_PHYS(pte_pfn(pte)) + offset;
+	}
+	ret = mem_alias_write_leaf(vma, pte, addr, phys, granule, buf, count);
+out_ptl:
+	spin_unlock(ptl);
+out_rcu:
+	rcu_read_unlock();
+	return ret;
 }
 
 /* Locked resident RAM copies plus swap-cache backing reads. */
@@ -1778,41 +1978,50 @@ long mem_read_kernel(pid_t pid, uint64_t addr, void *buf, size_t size)
     struct mem_read_ctx ctx;
     long ret;
 
-    if (!buf)
-        return -EINVAL;
-    if (size == 0 || size > (4 * 1024 * 1024))
-        return -EINVAL;
-
     ret = mem_read_ctx_init_pid(&ctx, pid);
     if (ret)
         return ret;
 
-    ret = mem_read_ctx_read(&ctx, addr, buf, size);
+    ret = mem_read_mm(ctx.mm, addr, buf, size);
     mem_read_ctx_release(&ctx);
     return ret;
 }
 
-long mem_write_kernel(pid_t pid, uint64_t addr, const void *buf, size_t size)
+long mem_read_mm(struct mm_struct *mm, uint64_t addr, void *buf, size_t size)
 {
-    struct mem_read_ctx ctx;
-    ssize_t ret;
+    if (!mm || !buf)
+        return -EINVAL;
+    if (size == 0 || size > (4 * 1024 * 1024))
+        return -EINVAL;
+    return mem_copy_range(mm, (unsigned long)addr, buf, size, false, false);
+}
 
-    if (!buf)
+long mem_write_mm(struct mm_struct *mm, uint64_t addr, const void *buf,
+                  size_t size)
+{
+    ssize_t ret;
+    size_t done = 0;
+
+    if (!mm || !buf)
         return -EINVAL;
     if (size == 0 || size > (4 * 1024 * 1024))
         return -EINVAL;
 
-    ret = mem_read_ctx_init_pid(&ctx, pid);
-    if (ret)
-        return ret;
-
-    mmap_read_lock(ctx.mm);
-    ret = nc_memwrite_kernel(ctx.mm, (unsigned long)addr, buf, size);
-    mmap_read_unlock(ctx.mm);
-    mem_read_ctx_release(&ctx);
+    mmap_read_lock(mm);
+    while (done < size) {
+        ret = nc_memwrite_kernel(mm, (unsigned long)addr + done,
+                                 (const char *)buf + done, size - done);
+        if (ret <= 0) {
+            if (!ret)
+                ret = -EFAULT;
+            break;
+        }
+        done += ret;
+    }
+    mmap_read_unlock(mm);
     if (ret < 0)
         return ret;
-    if ((uint64_t)ret != size)
+    if (done != size)
         return -EFAULT;
 
     return 0;

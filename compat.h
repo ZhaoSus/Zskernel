@@ -87,13 +87,6 @@ extern struct file *(*dfm_fget_task)(struct task_struct *task, unsigned int fd);
 /* Old kernels take (file, int *err), newer ones only (file); passing a
  * spare int pointer is safe on both. */
 extern void *(*dfm_sock_from_file)(void *file, void *err);
-/* Optional: direct-channel gyro writer.  Resolve at runtime because not all
- * GKI kernels export access_process_vm; gyro direct mode disables itself when
- * this pointer is NULL. */
-typedef int (*dfm_access_process_vm_fn)(struct task_struct *tsk,
-					unsigned long addr, void *buf,
-					int len, unsigned int gup_flags);
-extern dfm_access_process_vm_fn dfm_access_process_vm;
 struct srcu_struct;
 /* Keep the real kernel prototype: KCFI hashes the pointed-to
  * function type, and a void * parameter hashes differently from
