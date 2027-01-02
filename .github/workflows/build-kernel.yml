@@ -5,7 +5,13 @@ on:
     branches:
       - main
     paths-ignore:
+      # Docs, workflow and loader-only changes must not build or publish here.
+      # Keep this non-kernel set aligned with the loader-only guard.
       - 'sdk/**'
+      - 'README.md'
+      - 'docs/**'
+      - '.github/**'
+      - '.gitignore'
   pull_request:
   workflow_dispatch:
 

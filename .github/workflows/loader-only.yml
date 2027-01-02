@@ -47,7 +47,9 @@ jobs:
             exit 0
           fi
           changed="$(git diff --name-only "$base" HEAD)"
-          kernel="$(printf '%s\n' "$changed" | grep -vE '^(sdk/|\.github/|README\.md)' | grep -v '^$' || true)"
+          # Non-kernel paths mirror build-kernel.yml paths-ignore: docs or
+          # workflow-only commits must not trigger a kernel build/release.
+          kernel="$(printf '%s\n' "$changed" | grep -vE '^(sdk/|docs/|\.github/|README\.md$|\.gitignore$)' | grep -v '^$' || true)"
           if [ -n "$kernel" ]; then
             echo "::warning::Kernel sources changed ($kernel); skipping loader-only rebuild."
             echo "skip=true" >> "$GITHUB_OUTPUT"
